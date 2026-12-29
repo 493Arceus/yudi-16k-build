@@ -1,0 +1,303 @@
+name: yudi macOS 27.3 (26C5035r) Open-Source XNU Kernel Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: UniXNU core branch or commit
+        type: string
+        default: 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+      page_size:
+        description: Kernel page size
+        type: choice
+        options: [4k, 16k]
+        default: 16k
+      enable_cache:
+        description: Use GitHub Actions cache for XNU feeds and build tree
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yudi-xnu-12377-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the build patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: overlay
+          persist-credentials: false
+      - name: Checkout upstream yudi v1.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: a414339491-source/xiaomi-pad6max-macos
+          ref: 80fc6b6cf2ada9c0e8a2d10aa42214aa17233676
+          path: yudi-port-lab
+          persist-credentials: false
+      - name: Apply the open-source driver patch
+        working-directory: yudi-port-lab
+        run: git apply --whitespace=error ../overlay/yudi.patch
+      - name: Run unit tests (memory + yudi_lab)
+        working-directory: yudi-port-lab
+        run: |
+          python3 -m unittest -v test_memory
+          python3 -m unittest discover -s tests -t . -v
+      - name: Run macOS 26C5035r preflight red-line audit
+        working-directory: yudi-port-lab
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          proc = subprocess.run(
+              [sys.executable, "yudi_cli.py", "preflight",
+               "configs/board-macos-26C5035r.toml",
+               "configs/yudi_macos_26C5035r_defconfig"],
+              capture_output=True, text=True
+          )
+          print(proc.stdout)
+          data = json.loads(proc.stdout)
+          if not data.get("red_line_clean"):
+              raise SystemExit("ABORT: signature/AMFI red-line violation")
+          if not data.get("native_aes_safe"):
+              raise SystemExit("ABORT: CONFIG_XNU_NATIVE_AES must stay unset")
+          PY
+
+  xnu-build-macos26:
+    needs: preflight-audit
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      LC_ALL: C
+      TZ: UTC
+      PYTHONUTF8: 1
+      UNIXNU_IPSW_JOBS: 16
+      UNIXNU_XNU_TARGET: macosx
+      YUDI_PLACEHOLDER_FW: "1"
+      PAGE_SIZE: ${{ inputs.page_size }}
+      CONFIG_NAME: ${{ inputs.page_size == '16k' && 'yudi_macos27_16k' || 'yudi_macos27' }}
+    steps:
+      - name: Checkout the build patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: overlay
+          persist-credentials: false
+      - name: Checkout upstream yudi v1.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: a414339491-source/xiaomi-pad6max-macos
+          ref: 80fc6b6cf2ada9c0e8a2d10aa42214aa17233676
+          path: yudi-port-lab
+          persist-credentials: false
+      - name: Apply the open-source driver patch
+        working-directory: yudi-port-lab
+        run: git apply --whitespace=error ../overlay/yudi.patch
+
+      - name: Checkout UniXNU core (with submodules)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout UniXNU-sheng reference (package + xnu-12377 storage patches)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: 632d260efe314b07a481d260367b4d4984a2c4b2
+          path: UniXNU-sheng
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.13"
+
+      - name: Install macOS kernel build dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          df -h "$GITHUB_WORKSPACE"
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            else
+              XCODE_DEV=$(xcode-select -p)
+            fi
+          fi
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE_DEV"
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          NEED_BREW=""
+          for pkg in dtc llvm lld cmake ninja bison pkgconf unifdef openssl@3 zstd; do
+            brew list --formula "$pkg" >/dev/null 2>&1 || NEED_BREW="$NEED_BREW $pkg"
+          done
+          if [ -n "$NEED_BREW" ]; then
+            brew install $NEED_BREW
+          fi
+          echo 'Skipping ipsw install (open-source --skip-prelink mode)'
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun clang --version
+          python3 --version
+
+      - name: Compute kernel SDK cache key
+        id: kernel-sdk
+        if: inputs.enable_cache
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, subprocess
+          from pathlib import Path
+          version = (
+              subprocess.check_output(["xcodebuild", "-version"])
+              + subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-version"])
+          )
+          key = "yudi-" + os.environ["CONFIG_NAME"] + "-" + hashlib.sha256(version).hexdigest()[:16]
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+              out.write(f"key={key}\n")
+          PY
+
+      - name: Restore feeds and kernel build cache
+        id: build-cache
+        if: inputs.enable_cache
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.CONFIG_NAME }}/xnu-inputs.json
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.CONFIG_NAME }}/tree/.cache/xnu-work
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.CONFIG_NAME }}/tree/.cache/fakeroot
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.CONFIG_NAME }}/tree/build/xnu
+
+      - name: Pin the display and board drivers
+        run: |
+          set -euo pipefail
+          git -C UniXNU-sheng submodule update --init --depth 1 --jobs 4 -- \
+            drivers/ShengHidInput drivers/QcomDwc3 drivers/Ath12kWifi drivers/QcaBluetooth
+          # UniXNU refreshes clean submodules during fetch. Keep the board revisions selected.
+          git -C UniXNU/drivers/GopFramebuffer fetch --depth 1 origin 526b52c107b3ed530683c0ae14dde0e400f4d24b
+          git -C UniXNU/drivers/GopFramebuffer checkout --detach FETCH_HEAD
+          printf '\n// yudi: keep GopFramebuffer 526b52c through fetch\n' >> UniXNU/drivers/GopFramebuffer/NativeDpuBackend.h
+          git -C UniXNU/drivers/Adreno740 fetch --depth 1 origin 9bf9160945029173f2c64a688f8caed8d74927c5
+          git -C UniXNU/drivers/Adreno740 checkout --detach FETCH_HEAD
+          python3 UniXNU-sheng/drivers/QcaBluetooth/tools/prepare-linux.py
+
+          git init -q .cache-qcom-iris
+          git -C .cache-qcom-iris fetch --depth 1 https://github.com/UniXNU/QcomIris.git 3944d594347d39c4723e6fb41ac37018483e13e5
+          git -C .cache-qcom-iris checkout --detach FETCH_HEAD
+          IRIS=drivers/media/platform/qcom/iris
+          mkdir -p ".cache-qcom-iris/deps/linux/$IRIS"
+          for f in iris_vpu_buffer.c iris_vpu_buffer.h iris_hfi_gen1_defines.h iris_hfi_gen2_defines.h; do
+            curl -fsSL --retry 4 --max-time 60 -o ".cache-qcom-iris/deps/linux/$IRIS/$f" \
+              "https://raw.githubusercontent.com/torvalds/linux/d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd/$IRIS/$f"
+          done
+          python3 .cache-qcom-iris/tools/fetch-sources.py --offline
+
+      - name: Stage yudi device and compile Wi-Fi
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --filter=blob:none --sparse --branch v7.0 https://github.com/torvalds/linux.git linux-ath11k
+          test "$(git -C linux-ath11k rev-parse HEAD)" = 028ef9c96e96197026887c0f092424679298aae8
+          git -C linux-ath11k sparse-checkout set drivers/net/wireless/ath/ath11k drivers/bus/mhi drivers/soc/qcom lib include
+          python3 yudi-port-lab/scripts/stage_yudi_device.py --ws-root "$PWD" --page-size "$PAGE_SIZE"
+
+      - name: Configure and fetch kernel feeds
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          test -s "$YUDI_ATH11K_OBJ"
+          test -d "$YUDI_ATH12K_INC"
+          python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode pre-fetch
+          ./unixnu defconfig "${CONFIG_NAME}_defconfig" -D ../yudi-device --os macos-27
+          ./unixnu fetch --os macos-27 xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily IOHIDFamily sm8550 ShengUfs
+          test "$(git -C drivers/GopFramebuffer rev-parse HEAD)" = 526b52c107b3ed530683c0ae14dde0e400f4d24b
+          test "$(git -C drivers/Adreno740 rev-parse HEAD)" = 9bf9160945029173f2c64a688f8caed8d74927c5
+          python3 ../yudi-port-lab/scripts/patch_unixnu_sm8475.py --unixnu "$PWD" --mode post-fetch
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Compile open-source XNU 12377.121.6 kernel (--skip-prelink)
+        id: build-kernel
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! ./unixnu build kernel --os macos-27 --skip-prelink; then
+            for f in "out/yudi/macos-27.3-26C5035r/$CONFIG_NAME"/logs/*.log; do
+              if [ -f "$f" ]; then tail -n 100 "$f"; fi
+            done
+            exit 1
+          fi
+
+      - name: Verify unprelinked kernel and device firmware placeholders
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          cfg = os.environ['CONFIG_NAME']
+          base = pathlib.Path('UniXNU/out/yudi/macos-27.3-26C5035r') / cfg
+          meta = json.loads((base / 'kernel/kernel.json').read_text())
+          data = (base / 'kernel/kernel.macho').read_bytes()
+          if not meta['prelink_skipped'] or meta['native_sha256'] != hashlib.sha256(data).hexdigest():
+              raise SystemExit('Expected a native, unprelinked kernel')
+          stamp = base / 'tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/.page-size-mode'
+          if stamp.read_text().strip() != ('1' if os.environ['PAGE_SIZE'] == '16k' else '0'):
+              raise SystemExit('Unexpected XNU object page size')
+          for magic, size in [(b'YUDI_OSS_PLACEHOLDER_NVT_245760!', 245760), (b'YUDI_OSS_PLACEHOLDER_ZAP_011608!', 11608)]:
+              if data.count(magic) != 1 or magic.ljust(size, b'\0') not in data:
+                  raise SystemExit('Missing or populated firmware slot')
+          dest = pathlib.Path('artifacts')
+          (dest / 'mach.development.bcm2837.unstripped.noctf').write_bytes(data)
+          (dest / 'build.txt').write_text(os.environ['GITHUB_SHA'] + '\n' + cfg + '\n')
+          PY
+          (cd artifacts && shasum -a 256 build.txt mach.development.bcm2837.unstripped.noctf > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload open-source unprelinked XNU artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: yudi-xnu-12377-oss-unprelinked-${{ inputs.page_size }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Check the matching YudiStats user interface
+        run: |
+          xcrun swiftc -typecheck -target arm64-apple-macos15.0 \
+            -framework SwiftUI -framework AppKit -framework IOKit -framework CoreWLAN \
+            yudi-port-lab/tools/YudiStatsV3.swift
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: yudi-xnu-build-logs
+          path: UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.CONFIG_NAME }}/logs/*.log
+          retention-days: 1
+
+      - name: Save feeds and kernel build cache
+        if: inputs.enable_cache && steps.build-kernel.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.CONFIG_NAME }}/xnu-inputs.json
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.CONFIG_NAME }}/tree/.cache/xnu-work
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.CONFIG_NAME }}/tree/.cache/fakeroot
+            UniXNU/out/yudi/macos-27.3-26C5035r/${{ env.CONFIG_NAME }}/tree/build/xnu
