@@ -838,7 +838,7 @@ index 2e1b4710e6bfbbc9f1b75ac2bd3764693f2486e4..669d18354307c9582568f7f99c5e2a2d
          state->staged_count = 0;
          for (uint8_t i = 0; i < pkt_n; ++i) {
 diff --git a/package/YudiUsbCdc.cpp b/package/YudiUsbCdc.cpp
-index 802aa03b9c088aeee1ab645db56285fa6a661dea..802d7e3523e4d7638e58b85d2c3e4d162a7cdeeb 100644
+index 802aa03b9c088aeee1ab645db56285fa6a661dea..c3601c9cad27400299fae88019fa7ea4c1145984 100644
 --- a/package/YudiUsbCdc.cpp
 +++ b/package/YudiUsbCdc.cpp
 @@ -85,7 +85,6 @@ extern volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
@@ -873,6 +873,28 @@ index 802aa03b9c088aeee1ab645db56285fa6a661dea..802d7e3523e4d7638e58b85d2c3e4d16
      unsigned idleSpins = 0;
      while (!gFailed) {
          unsigned burst = 0;
+@@ -2076,7 +2074,11 @@ extern "C" void yudi_usb_cdc_run(void) {
+         }
+         const bool panelOff = (&native_legacy_panel_off &&
+                                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+-        const bool usbOffline = (&native_charger_stats &&
++        // Until the battery service publishes (stage 4), zero is just the initial
++        // value. A RAM-only boot deliberately leaves this service disabled.
++        const bool batteryReady = (&native_battery_stats &&
++                                   __atomic_load_n(&native_battery_stats[0], __ATOMIC_ACQUIRE) == 4);
++        const bool usbOffline = (batteryReady && &native_charger_stats &&
+                                  __atomic_load_n(&native_charger_stats[0], __ATOMIC_ACQUIRE) == 0);
+         if (usbOffline && (gConfigured || gDtr[0] || gDtr[1])) {
+             disconnectAll();
+@@ -2100,7 +2102,7 @@ extern "C" void yudi_usb_cdc_run(void) {
+             if (idleSpins < 200u) ++idleSpins;
+             unsigned sleepMs = 5u;
+             if (panelOff) sleepMs = 250u;
+-            else if (idleSpins >= 200u) sleepMs = gConfigured ? 25u : 100u;
++            else if (idleSpins >= 200u && (gConfigured || batteryReady)) sleepMs = gConfigured ? 25u : 100u;
+             IOSleep(sleepMs);
+         }
+     }
 diff --git a/scripts/build-yudi-ath11k.py b/scripts/build-yudi-ath11k.py
 index c1f388369e87c942006484c3f5ebbd0c74de55ad..4229f3b1843a9a6d54149750dc697ff0649917b9 100644
 --- a/scripts/build-yudi-ath11k.py
@@ -1008,7 +1030,7 @@ index d57bd9c261fc955bb4816e2721847635c3580e19..39595f116cd3dee10de068f1abade5b3
  print('Sleep: compiled SM8475 ShengSleep.o (lid GPIO 10, reserved GPIOs 28..31 & 36..39 skipped)')
  
 diff --git a/scripts/build_yudi_boot_image.py b/scripts/build_yudi_boot_image.py
-index 6262f9750592cada0951cb2cd2e8e22733427cdd..2989f75568122a3460cb758854d06058a38105f4 100644
+index 6262f9750592cada0951cb2cd2e8e22733427cdd..b7391a8ca1d79a4e018562c8f4c054341eaab886 100644
 --- a/scripts/build_yudi_boot_image.py
 +++ b/scripts/build_yudi_boot_image.py
 @@ -21,6 +21,23 @@ from pathlib import Path
@@ -1018,7 +1040,7 @@ index 6262f9750592cada0951cb2cd2e8e22733427cdd..2989f75568122a3460cb758854d06058
 +# DarwinBoot passes these arguments ahead of the kernel's built-in board defaults.
 +# This probe stops at early XNU without a root disk. CDC runs from the BSD late probe.
 +RAM_PROBE_ARGS = (
-+    "-v kt_fixed_zones=120 use_contiguous_hint=0 timebase-hz=24000000 "
++    "-v vc-text=1 kt_fixed_zones=120 use_contiguous_hint=0 timebase-hz=24000000 "
 +    "smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 "
 +    "native-source-storage=0 native-ufs-root=0 data-persist=0 data-reset=0 "
 +    "storage-probe=0 ufs-bench=0 log=0 diag-export=0 "
