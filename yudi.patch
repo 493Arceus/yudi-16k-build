@@ -91,6 +91,54 @@ index 3980206bc60ae60e45471dd949e0c37ede993ddd..4b90c15ee6f0683f3731c03fa5c9e3fe
      addon_out = WORK / "desktop-addon-clean.bin"
      write_addon(addon_out, addon_entries)
  
+diff --git a/package/LaunchdJobLists.h b/package/LaunchdJobLists.h
+index b616d44a667039ca96e9aea14bf0d5987222c697..e1e4acfa01f4d9fb440a5c05993b9999f7f954e4 100644
+--- a/package/LaunchdJobLists.h
++++ b/package/LaunchdJobLists.h
+@@ -2,6 +2,16 @@
+ // Adds labels to a dictionary of launchd's job lists (XML property lists, label -> true). Text only, so the host test runs it as it is.
+ #pragma once
+ 
++// All callers hold NUL-terminated XML. Linux's host libc lacks BSD strnstr.
++static inline char *launchd_job_list_find(const char *text, const char *needle)
++{
++#ifdef KERNEL
++	return strnstr(text, needle, strlen(text));
++#else
++	return strstr(text, needle);
++#endif
++}
++
+ // Adds <key>label</key><true/> for each comma-separated label that `text` does not name yet, whatever its value there. The dictionary
+ // is the one that follows `anchor`, or the first one when `anchor` is NULL. Returns the number of labels added, -1 when there is no
+ // such dictionary, or -2 when the result does not fit; `text` is then unusable.
+@@ -10,7 +20,7 @@ static inline int launchd_job_list_add(char *text, size_t capacity, const char *
+ 	static const char open_tag[] = "<dict>", empty_tag[] = "<dict/>", both_tags[] = "<dict></dict>";
+ 	static const char head[] = "<key>", tail[] = "</key>", value[] = "<true/>";
+ 	size_t length = strlen(text);
+-	char *at = strnstr(text, anchor ? anchor : "<dict", length);
++	char *at = launchd_job_list_find(text, anchor ? anchor : "<dict");
+ 	int added = 0;
+ 
+ 	if (!at) {
+@@ -42,7 +52,7 @@ static inline int launchd_job_list_add(char *text, size_t capacity, const char *
+ 		}
+ 		const size_t size = (size_t)(end - label);
+ 		int known = size == 0;
+-		for (const char *key = text; !known && (key = strnstr(key, head, strlen(key))); ) {
++		for (const char *key = text; !known && (key = launchd_job_list_find(key, head)); ) {
+ 			key += sizeof(head) - 1;
+ 			known = !strncmp(key, label, size) && !strncmp(key + size, tail, sizeof(tail) - 1);
+ 		}
+@@ -82,7 +92,7 @@ static inline int launchd_job_list_enable(char *text, size_t capacity, const cha
+ 		}
+ 		const size_t size = (size_t)(end - label);
+ 		if (size > 0) {
+-			for (char *key = text; (key = strnstr(key, head, length - (size_t)(key - text))) != NULL;) {
++			for (char *key = text; (key = launchd_job_list_find(key, head)) != NULL;) {
+ 				key += sizeof(head) - 1;
+ 				if (!strncmp(key, label, size) && !strncmp(key + size, tail, sizeof(tail) - 1)) {
+ 					char *val = key + size + sizeof(tail) - 1;
 diff --git a/package/QcomUcsi.h b/package/QcomUcsi.h
 index 7f9c29fbd8b50376655f5d194221aca11073c805..fdcf490cb9370666a0ca7d38b353ebe1b25b304d 100644
 --- a/package/QcomUcsi.h
