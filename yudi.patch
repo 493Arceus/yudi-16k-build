@@ -1,0 +1,1795 @@
+diff --git a/installer/backend/init b/installer/backend/init
+index 4357f61565744609acbbcd77b8291b19451c7ea1..d57c24513442c1ceebeccc61c1984becbaebf99f 100644
+--- a/installer/backend/init
++++ b/installer/backend/init
+@@ -100,6 +100,31 @@ def harvest(root: pathlib.Path) -> bool:
+         if found is not None:
+             dst.write_bytes(found.read_bytes())
+             print(f"Extracted {fname} from {found} ({dst.stat().st_size} B)")
++    # The kernel reads split .bNN images directly from modem. Only stage a standalone VPU image.
++    vpu = fw_dir / "vpu20_4v.mbn"
++    if not vpu.exists():
++        for folder in ("image", "firmware", "etc/firmware"):
++            src = root / folder / vpu.name
++            if not src.is_file():
++                continue
++            data = src.read_bytes()
++            if len(data) < 64 or data[:6] not in (b"\x7fELF\x01\x01", b"\x7fELF\x02\x01"):
++                continue
++            # Reject metadata-only images whose program segments live in separate files.
++            if data[4] == 1:
++                phoff, stride, count = struct.unpack_from("<I10xHH", data, 28)
++                phdr = struct.Struct("<II8xI12x")
++            else:
++                phoff, stride, count = struct.unpack_from("<Q14xHH", data, 32)
++                phdr = struct.Struct("<I4xQ16xQ16x")
++            end = phoff + count * stride
++            if stride != phdr.size or not 0 < count <= 64 or end > len(data):
++                continue
++            loads = [(off, size) for kind, off, size in phdr.iter_unpack(data[phoff:end]) if kind == 1 and size]
++            if loads and all(off + size <= len(data) for off, size in loads):
++                vpu.write_bytes(data)
++                print(f"Extracted {vpu.name} from {src} ({len(data)} B)")
++                break
+     return all(dst.is_file() and dst.stat().st_size > 4096 for dst in wanted.values())
+ 
+ if harvest(pathlib.Path("/mnt/modem")):
+diff --git a/installer/backend/yudi_assemble.py b/installer/backend/yudi_assemble.py
+index 3980206bc60ae60e45471dd949e0c37ede993ddd..4b90c15ee6f0683f3731c03fa5c9e3fea6e6230b 100644
+--- a/installer/backend/yudi_assemble.py
++++ b/installer/backend/yudi_assemble.py
+@@ -565,6 +565,14 @@ def write_boot_partition(boot_img: Path, slot: str) -> None:
+         os.fsync(f.fileno())
+ 
+ 
++def add_vpu_firmware(entries: list[tuple[str, int, bytes]]) -> None:
++    fw = FW_DIR / "vpu20_4v.mbn"
++    if fw.is_file():
++        name = f"firmware/qcom/sm8475/yudi/{fw.name}"
++        entries[:] = [entry for entry in entries if entry[0] != name]
++        entries.append((name, 0o644, fw.read_bytes()))
++
++
+ def run_update(report, cancel_evt) -> None:
+     """Lossless on-tablet update: rebuilds & flashes ONLY boot_<slot> without touching userdata."""
+     slot = current_slot()
+@@ -599,8 +607,11 @@ def run_update(report, cancel_evt) -> None:
+ 
+     # Clean existing gpuaddon (strip any legacy org.unixnu.* plists)
+     addon_out = WORK / "desktop-addon-clean.bin"
++    entries = []
+     if "kernel.macho.gpuaddon" in existing:
+         entries = [e for e in read_addon(existing["kernel.macho.gpuaddon"]) if e[0] not in STRIPPED_LEGACY_PLISTS]
++    add_vpu_firmware(entries)
++    if entries:
+         write_addon(addon_out, entries)
+ 
+     report("boot", 92)
+@@ -618,7 +629,7 @@ def run_update(report, cancel_evt) -> None:
+         "--size-mib", "188",
+         "--kernel-args", STAGE153_KERNEL_ARGS,
+     ]
+-    if addon_out.is_file():
++    if entries:
+         cmd += ["--gpu-addon", str(addon_out)]
+     if "scratch-data.img" in existing:
+         cmd += ["--data-ramdisk", str(existing["scratch-data.img"])]
+@@ -712,7 +723,7 @@ def run_install(report, cancel_evt) -> None:
+         "--fairplay-defaults", "--maxvnodes", "131072", "--macos27-text-fixups",
+     ], check=True)
+ 
+-    # Build clean NGPUADD2 addon from open-source userland + HiDPI override + tablet's own modem BT firmware
++    # Build clean NGPUADD2 addon from open-source userland, HiDPI override and on-device firmware.
+     u_dir = pre["userland_dir"]
+     addon_entries = []
+     owner_cdhashes: list[bytes] = []
+@@ -739,6 +750,7 @@ def run_install(report, cancel_evt) -> None:
+         for fw in sorted(modem_img.glob("hp*")):
+             if fw.is_file():
+                 addon_entries.append((f"firmware/qca/{fw.name}", 0o755, fw.read_bytes()))
++    add_vpu_firmware(addon_entries)
+     addon_out = WORK / "desktop-addon-clean.bin"
+     write_addon(addon_out, addon_entries)
+ 
+diff --git a/package/QcomUcsi.h b/package/QcomUcsi.h
+index 7f9c29fbd8b50376655f5d194221aca11073c805..fdcf490cb9370666a0ca7d38b353ebe1b25b304d 100644
+--- a/package/QcomUcsi.h
++++ b/package/QcomUcsi.h
+@@ -148,7 +148,9 @@ static inline void ucsi_apply_conn_status(struct QcomUcsi *u, uint32_t status) {
+      * power_dir bit 20, partner flag USB bit 21, partner type bits 31:29. */
+     const int connected = (int)((status >> 19) & 1u);
+     const int connect_change = (int)((status >> 14) & 1u);
+-    if (!u->status_valid || connected != u->connected || (connect_change && !u->connect_change_latched)) {
++    const uint8_t power_dir = (uint8_t)((status >> 20) & 1u);
++    if (!u->status_valid || connected != u->connected || (connected && power_dir != u->power_dir) ||
++        (connect_change && !u->connect_change_latched)) {
+         u->connection_generation++;
+         u->data_host_requested = u->data_host_error = 0;
+     }
+@@ -156,7 +158,7 @@ static inline void ucsi_apply_conn_status(struct QcomUcsi *u, uint32_t status) {
+     u->status = status;
+     u->connected = connected;
+     u->power_op_mode = (uint8_t)((status >> 16) & 7u);
+-    u->power_dir = (uint8_t)((status >> 20) & 1u);
++    u->power_dir = power_dir;
+     u->usb = (int)((status >> 21) & 1u);
+     u->partner = (int)(status >> 29);
+     u->status_valid = 1;
+@@ -437,7 +439,7 @@ static inline uint32_t ucsi_tick(struct QcomUcsi *u, uint8_t *out) {
+ /* MiPPS authentication uses the host data role. SET_UOR leaves the power role
+  * and the firmware's PD/PPS contract unchanged. */
+ static inline uint32_t ucsi_request_data_host(struct QcomUcsi *u, uint8_t *out) {
+-    if (u->state != kUcsiReady || !u->connected || u->data_host_requested || u->data_host_error ||
++    if (u->state != kUcsiReady || !u->connected || u->power_dir || u->data_host_requested || u->data_host_error ||
+         u->power_op_mode != kUcsiPwrOpModePd || u->partner != kUcsiPartnerDfp) return 0;
+     u->data_host_requested = 1;
+     return ucsi_command(u, kUcsiSetDataHost, out, kUcsiDataHost);
+@@ -445,7 +447,7 @@ static inline uint32_t ucsi_request_data_host(struct QcomUcsi *u, uint8_t *out)
+ static inline int ucsi_data_host(const struct QcomUcsi *u) {
+     if (u->state == kUcsiFailed || u->data_host_error) return -95;
+     if (!u->status_valid || u->state != kUcsiReady) return 0;
+-    if (!u->connected) return -107;
++    if (!u->connected || u->power_dir) return -107;
+     return u->partner == kUcsiPartnerUfp ? 1 : 0;
+ }
+ #endif
+diff --git a/package/ShengBattmgr.c b/package/ShengBattmgr.c
+index 868e6a9f5e15b9d7eae72391ff28446b2382936d..3515634b5531fda10ea283cf7ae9083ecff4295c 100644
+--- a/package/ShengBattmgr.c
++++ b/package/ShengBattmgr.c
+@@ -5,9 +5,8 @@
+  * health 1, present 2, charge type 3, capacity 4 (hundredths of a percent), SOH 5, OCV 6, voltage now 7 (uV), voltage max 8, current
+  * now 9 (uA), thermal level 10, its max 11, charge current 12 (uA), temperature 13 (hundredths of a degree), technology 14, charge
+  * counter 15 (uAh), cycle count 16, full design 17 (uAh), full 18 (uAh), model 19 (a string), time to full 20 (s), time to empty 21 (s).
+- * USB: online 0, voltage now 1 (uV), voltage max 2, current now 3 (uA), current max 4, input current limit 5, type 6, adapter type 7.
+- * Board: battery authenticated 3, adapter type 7, PD adapter authenticated 0x18, input suspended 0x2a, adapter watts 0x33, smart_chg
+- * 0x70, the fuel gauges 0x8a/0x8b and 0xa6/0xa7, second cell authenticated 0xa5. */
++ * USB: online 0, voltage now 1 (uV), voltage max 2, current now 3 (uA), current max 4, input current limit 5, type 6, adapter type 7,
++ * real type 11. */
+ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
+     [BmStatus] = {SHENG_BATTMGR_OP_BATTERY_GET, 0, 0},
+     [BmPresent] = {SHENG_BATTMGR_OP_BATTERY_GET, 2, 0},
+@@ -36,7 +35,8 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
+     [BmChargeType] = {SHENG_BATTMGR_OP_BATTERY_GET, 3, 0},
+     [BmThermalLevel] = {SHENG_BATTMGR_OP_BATTERY_GET, 10, 0},
+     [BmChargeCurrent] = {SHENG_BATTMGR_OP_BATTERY_GET, 12, 0},
+-    [BmRealType] = {SHENG_BATTMGR_OP_BOARD_GET, 0x07, 0},
++    /* yudi-t-oss qti_battery_charger.c reads USB_REAL_TYPE for PD/PPS. The XM property number varies by firmware. */
++    [BmRealType] = {SHENG_BATTMGR_OP_USB_GET, 11, 0},
+     [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 0x30, 0},       /* SM8475 XM_PROP_POWER_MAX */
+     [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 0x15, 0},     /* SM8475 XM_PROP_PD_VERIFED */
+     [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},      /* SM8475 XM_PROP_AUTHENTIC */
+@@ -202,6 +202,7 @@ static void advance(ShengBattmgr *b)
+ 
+ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
+ {
++    b->limit_due = 0;  /* Re-evaluate unsent input limits after a cable or charger notification. */
+     if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
+     b->keyboard_tries = 0;  /* periodic cycles retry an unacknowledged state, at most three sends per cycle */
+     b->thermal_tries = 0;
+@@ -285,18 +286,27 @@ static uint32_t wanted_limit(const ShengBattmgr *b, int port)
+     return port == 1 ? b->sdp_limit_ua : port == 3 ? 1500000u : 0u;
+ }
+ 
+-/* After a cycle: match SharkyWoA bm_evaluate_sdp_cdp_icl(): never touch ICL on PD/PD_DRP/PD_PPS
+- * (6..8) ports; otherwise prefer RealType over UsbAdapter/UsbType for SDP/CDP limits, up to 3 tries. */
+-static void check_limit(ShengBattmgr *b)
++int sheng_battmgr_usb_type(const ShengBattmgr *b)
+ {
++    if (b->ucsi_no_sink || !((b->valid >> BmUsbOnline) & 1u) || b->value[BmUsbOnline] <= 0) return 0;
+     const int adap = (b->valid >> BmUsbAdapter) & 1u ? b->value[BmUsbAdapter] : 0;
+-    if (adap == 6 || adap == 7 || adap == 8) return;
+     const int real_type = (b->valid >> BmRealType) & 1u ? b->value[BmRealType] : 0;
+-    const int port = real_type > 0 ? real_type : (adap > 0 ? adap : ((b->valid >> BmUsbType) & 1u ? b->value[BmUsbType] : 0));
++    const int usb = (b->valid >> BmUsbType) & 1u ? b->value[BmUsbType] : 0;
++    if (real_type >= 6 && real_type <= 8) return real_type;
++    if (adap >= 6 && adap <= 8) return adap;
++    if (usb >= 6 && usb <= 8) return usb;
++    if (b->ucsi_pd) return 6;
++    return real_type > 0 ? real_type : adap > 0 ? adap : usb;
++}
++
++static void check_limit(ShengBattmgr *b)
++{
++    const int port = sheng_battmgr_usb_type(b);
+     if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
+     const uint32_t want = wanted_limit(b, port);
+     if (!want || b->limit_tries >= 3) return;
+-    if ((b->valid >> BmUsbLimit) & 1u && b->value[BmUsbLimit] >= (int32_t)want - 100000) return;  /* 100 mA under it: input limiting */
++    if (!((b->valid >> BmUsbLimit) & 1u) || b->value[BmUsbLimit] < 0 ||
++        b->value[BmUsbLimit] >= (int32_t)want - 100000) return;
+     b->limit_due = want;
+ }
+ 
+@@ -620,9 +630,9 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
+ #define V(f) (b->value[(f)])
+     const int status = HAS(BmStatus) ? V(BmStatus) : 0;  /* POWER_SUPPLY_STATUS: 1 charging, 2 discharging, 3 not charging, 4 full */
+     s->present = HAS(BmPresent) ? V(BmPresent) != 0 : HAS(BmCapacity);
+-    s->external_known = HAS(BmUsbOnline);
++    s->external_known = b->ucsi_no_sink || HAS(BmUsbOnline);
+     s->status_known = HAS(BmStatus);
+-    s->external = HAS(BmUsbOnline) && V(BmUsbOnline) != 0;
++    s->external = !b->ucsi_no_sink && HAS(BmUsbOnline) && V(BmUsbOnline) > 0;
+     const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full);
+     const int64_t remaining = gauges ? (int64_t)(uint32_t)V(BmGauge1Remaining) + (uint32_t)V(BmGauge2Remaining) : 0;
+     const int64_t full = gauges ? (int64_t)(uint32_t)V(BmGauge1Full) + (uint32_t)V(BmGauge2Full) : 0;
+@@ -630,11 +640,13 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
+     s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+     s->charge_known = full > 0 || HAS(BmCapacity);
+     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
+-    s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
+-    int adapter = 0;
+-    if (s->external) {
+-        adapter = HAS(BmUsbAdapter) && V(BmUsbAdapter) > 0 ? V(BmUsbAdapter) : HAS(BmUsbType) ? V(BmUsbType) : 0;
+-        if (adapter < 6 && HAS(BmRealType) && V(BmRealType) >= 6 && V(BmRealType) <= 8) adapter = V(BmRealType);
++    s->current_ma = HAS(BmCurrent) ? -(V(BmCurrent) / 1000) : 0;
++    const int adapter = sheng_battmgr_usb_type(b);
++    s->usb_power_mw = -1;
++    if (s->external && ((b->valid >> BmUsbOnline) & 1u) &&
++        HAS(BmUsbVoltage) && V(BmUsbVoltage) > 0 && HAS(BmUsbCurrent)) {
++        const int64_t ua = V(BmUsbCurrent);
++        s->usb_power_mw = V(BmUsbVoltage) * (ua < 0 ? -ua : ua) / 1000000000;
+     }
+     /* A weak 500 mA SDP computer port with net battery drain is connected externally, not actively charging. */
+     const int sdp_net_discharge = s->external && adapter == 1 && HAS(BmCurrent) && s->current_ma < -50;
+diff --git a/package/ShengBattmgr.h b/package/ShengBattmgr.h
+index 011495d6712b1f5414f8a9221f597f6cca47db29..22496e6efcae2b5f4e0f0834840b5a6eeab6e25d 100644
+--- a/package/ShengBattmgr.h
++++ b/package/ShengBattmgr.h
+@@ -71,6 +71,7 @@ typedef struct {
+      * tries count for; the value due to be sent, the one in flight, tries for this port type, sets the firmware took, the last result
+      * (the firmware's, or -60 timed out) */
+     uint32_t sdp_limit_ua;
++    uint8_t ucsi_no_sink, ucsi_pd;  /* both zero until UCSI reports a connector status */
+     int32_t limit_port;
+     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
+     int32_t limit_result;
+@@ -117,6 +118,7 @@ typedef struct {
+     int time_to_empty_min, time_to_full_min;  /* -1 unknown */
+     uint32_t adapter_family;      /* kIOPSFamilyCode value, 0 when no adapter */
+     int adapter_mv, adapter_ma, adapter_watts;
++    int64_t usb_power_mw;         /* live VBUS voltage × current magnitude, -1 if unavailable */
+     int health, health_valid;     /* POWER_SUPPLY_HEALTH_* (1 Good), 0 unknown */
+     int soh;                      /* state of health 1..100 from BmSoh, 0 unknown */
+     int max_capacity_percent;     /* 1..100 (BmSoh, else full_mah*100/design_mah), 0 unknown */
+@@ -149,6 +151,8 @@ void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
+ void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
+ /* Non-zero while any request (read or write) is awaiting an ADSP reply. */
+ int sheng_battmgr_busy(const ShengBattmgr *b);
++/* Any current PD indication takes precedence over stale SDP/CDP detection. */
++int sheng_battmgr_usb_type(const ShengBattmgr *b);
+ /* The notification enable request (sent once the channel is up). */
+ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES]);
+ /* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that hardly change. */
+diff --git a/package/YudiPanelEsd.cpp b/package/YudiPanelEsd.cpp
+index 738a1ccb3d932df4372dfb59d6267fe0849872c8..a26201e03263277102af2fcb6200bfecfeab326a 100644
+--- a/package/YudiPanelEsd.cpp
++++ b/package/YudiPanelEsd.cpp
+@@ -630,6 +630,23 @@ static bool sendDsiVideoBllpDcs(uint8_t cmd) {
+     return ok;
+ }
+ 
++static void finishPanelWake() {
++    // The display request can change while the DSI sequence is in progress.
++    if (sheng_backlight_display && !__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) &&
++        !__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) sheng_backlight_display(true);
++    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
++}
++
++static bool failPanelStandby(uint32_t reason) {
++    yudi_panel_standby_stats[3] = yudi_panel_standby_stats[3] + 1u;
++    yudi_panel_standby_stats[5] = reason;
++    if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
++    setStandbyState(kStandbyAwake);
++    __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
++    finishPanelWake();
++    return false;
++}
++
+ static bool enterPanelStandby() {
+     if (!gPanel.dsi0.va || !gPanel.dsi1.va || !gPanel.intf1.va || !gPanel.intf2.va || !gPanel.dmaBuf.va) {
+         yudi_panel_standby_stats[5] = 1u;
+@@ -644,34 +661,20 @@ static bool enterPanelStandby() {
+     if (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) == 0u) {
+         setStandbyState(kStandbyAwake);
+         __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+-        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+-        if (sheng_backlight_display) sheng_backlight_display(true);
+-        return false;
++        finishPanelWake();
++        // A wake during backlight settling cancels standby without consuming a retry.
++        return true;
+     }
+ 
+     if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(true);
+ 
+     // 2. Dual-DSI LP DCS 0x28 (DISPLAY_OFF) -> 50 ms -> 0x10 (SLEEP_IN) -> 120 ms (never touches GPIO 0 reset or AVDD/AVEE).
+-    if (!sendDsiVideoBllpDcs(0x28u)) {
+-        yudi_panel_standby_stats[3] = yudi_panel_standby_stats[3] + 1u;
+-        yudi_panel_standby_stats[5] = 2u;
+-        if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
+-        setStandbyState(kStandbyAwake);
+-        __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+-        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+-        return false;
+-    }
++    if (!sendDsiVideoBllpDcs(0x28u)) return failPanelStandby(2u);
+     IOSleep(50);
+ 
+     if (!sendDsiVideoBllpDcs(0x10u)) {
+         (void)sendDsiVideoBllpDcs(0x29u);
+-        yudi_panel_standby_stats[3] = yudi_panel_standby_stats[3] + 1u;
+-        yudi_panel_standby_stats[5] = 3u;
+-        if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
+-        setStandbyState(kStandbyAwake);
+-        __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+-        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+-        return false;
++        return failPanelStandby(3u);
+     }
+     IOSleep(120);
+ 
+@@ -693,13 +696,7 @@ static bool enterPanelStandby() {
+         (void)sendDsiVideoBllpDcs(0x11u);
+         IOSleep(120);
+         (void)sendDsiVideoBllpDcs(0x29u);
+-        yudi_panel_standby_stats[3] = yudi_panel_standby_stats[3] + 1u;
+-        yudi_panel_standby_stats[5] = 4u;
+-        if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
+-        setStandbyState(kStandbyAwake);
+-        __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+-        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+-        return false;
++        return failPanelStandby(4u);
+     }
+ 
+     // 4. Pause Dual-DSI video/cmd engines and soft-reset FSMs so CMD engine is ready for LP wake.
+@@ -773,8 +770,7 @@ static void exitPanelStandby() {
+             else setStandbyState(kStandbyAwake);
+             IOLog("[YUDI-PANEL] Stage 1E cold wake failed rc=%d (consec=%u)\n", rc, gStandbyConsecFail);
+         }
+-        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+-        if (sheng_backlight_display) sheng_backlight_display(true);
++        finishPanelWake();
+         return;
+     }
+ 
+@@ -832,6 +828,7 @@ static void exitPanelStandby() {
+         yudi_panel_standby_stats[5] = 5u;
+         ++gStandbyConsecFail;
+         IOLog("[YUDI-PANEL] Stage 1C wake failed -> fallback cold doRecover() (consec=%u)\n", gStandbyConsecFail);
++        __atomic_store_n(&gRecoverSkipBacklight, 1u, __ATOMIC_RELEASE);
+         (void)doRecover();
+         if (gStandbyConsecFail >= 3u) {
+             setStandbyState(kStandbyFaulted);
+@@ -844,8 +841,7 @@ static void exitPanelStandby() {
+         yudi_panel_standby_stats[5] = 0u;
+         setStandbyState(kStandbyAwake);
+     }
+-    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+-    if (sheng_backlight_display) sheng_backlight_display(true);
++    finishPanelWake();
+     if (yudi_touch_check_alive) yudi_touch_check_alive();
+ }
+ 
+@@ -857,23 +853,20 @@ void panelEsdWorker(void *, wait_result_t) {
+     unsigned pwmZeroStreak = 0;
+     unsigned pwmRetryCount = 0;
+     int32_t prevBl = -1;
+-    unsigned offQuietMs = 0u;
++    uint64_t offQuietDeadline = 0;
+     for (;;) {
+         const uint32_t stNow = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
+         const bool wantOff = (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) != 0u) ||
+                              (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
+         if (stNow == kStandbyAsleep) {
+             if (!wantOff) {
+-                offQuietMs = 0u;
+                 exitPanelStandby();
+                 highStreak = 0;
+                 pulseMask = 0u;
+                 continue;
+             }
+-            // Asleep: wait up to 250 ms (4 Hz) or wake immediately on sheng_display_standby_notify(false) / wait_awake().
+-            uint64_t dl = 0;
+-            clock_interval_to_deadline(250u, NSEC_PER_MSEC, &dl);
+-            assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyWorkEv)), THREAD_UNINT, dl);
++            // All wake paths signal gStandbyWorkEv. Enroll before rechecking to avoid a lost wake.
++            assert_wait(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyWorkEv)), THREAD_UNINT);
+             if (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) == 0u &&
+                 __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) == 0u) {
+                 clear_wait(current_thread(), THREAD_AWAKENED);
+@@ -882,21 +875,17 @@ void panelEsdWorker(void *, wait_result_t) {
+             }
+             continue;
+         }
+-        if (wantOff && gStandbyEnabled && stNow == kStandbyAwake) {
+-            const bool panelOffFlag = !&native_legacy_panel_off ||
+-                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
+-            if (panelOffFlag) {
+-                offQuietMs += 25u;
+-                if (offQuietMs >= 400u) {
+-                    offQuietMs = 0u;
+-                    if (!enterPanelStandby()) {
+-                        if (++gStandbyConsecFail >= 3u) setStandbyState(kStandbyFaulted);
+-                    }
+-                    continue;
+-                }
++        if (wantOff && gStandbyEnabled && stNow == kStandbyAwake &&
++            (!&native_legacy_panel_off || __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u)) {
++            if (!offQuietDeadline) {
++                clock_interval_to_deadline(400u, NSEC_PER_MSEC, &offQuietDeadline);
++            } else if (mach_absolute_time() >= offQuietDeadline) {
++                offQuietDeadline = 0;
++                if (!enterPanelStandby() && ++gStandbyConsecFail >= 3u) setStandbyState(kStandbyFaulted);
++                continue;
+             }
+         } else {
+-            offQuietMs = 0u;
++            offQuietDeadline = 0;
+         }
+         IOSleep(wantOff ? 50u : 25u);
+         if (__atomic_load_n(&gPanel.recovering, __ATOMIC_ACQUIRE) != 0u) {
+diff --git a/package/YudiTouchProbe.cpp b/package/YudiTouchProbe.cpp
+index ece35a4e9bbb6fc64ce0e657a82c9e45947b55d4..1020330faeebb75ab27925ea186f6e3ea583e636 100644
+--- a/package/YudiTouchProbe.cpp
++++ b/package/YudiTouchProbe.cpp
+@@ -17,6 +17,7 @@
+ #include <pexpert/pexpert.h>
+ #include <stdint.h>
+ #include <string.h>
++#include "YudiPen.h"
+ 
+ extern "C" {
+ extern const uint8_t native_touch_firmware[];
+@@ -25,6 +26,7 @@ extern int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t
+ extern int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
+ extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+ 
++YudiPenState yudi_pen;
+ char native_touch_rows[4][120];
+ char native_touch_trace[8][120];
+ volatile uint32_t native_touch_loop_step;
+@@ -157,6 +159,7 @@ constexpr uint8_t kResetStateMax = 0xaf;
+ 
+ constexpr uint32_t kNvtChunk = 4096;
+ constexpr uint32_t kNvtPointLen = 65;
++constexpr uint32_t kNvtExtendedLen = 108;
+ constexpr unsigned kNvtFingers = 10;
+ constexpr unsigned kNvtMaxParts = 64;
+ 
+@@ -686,6 +689,66 @@ bool armTouchIrq() {
+     return true;
+ }
+ 
++void mapPoint(uint32_t rx, uint32_t ry, int &outX, int &outY) {
++    const uint32_t spanX = gSpanX > 1u ? gSpanX : 18000u;
++    const uint32_t spanY = gSpanY > 1u ? gSpanY : 28800u;
++    const uint32_t crx = rx < spanX ? rx : (spanX - 1u);
++    const uint32_t cry = ry < spanY ? ry : (spanY - 1u);
++    // Normalize into landscape 28800 x 18000 (matching NativeHidInput transformCoordinate(28800, 18000)).
++    const uint32_t sx = (uint32_t)((uint64_t)crx * 17999ull / (spanX - 1u)); // 0..17999 (portrait X)
++    const uint32_t sy = (uint32_t)((uint64_t)cry * 28799ull / (spanY - 1u)); // 0..28799 (portrait Y)
++    switch (gRot & 3u) {
++    case 0: outX = (int)sy;            outY = (int)sx;            break;
++    case 1: outX = (int)sy;            outY = (int)(17999u - sx); break; // matches yudi Linux nt36xxx.c
++    case 2: outX = (int)(28799u - sy); outY = (int)sx;            break;
++    default: outX = (int)(28799u - sy); outY = (int)(17999u - sx); break;
++    }
++    if (gScaleX != 1000u || gOffX != 0) {
++        int64_t cx = ((int64_t)outX * (int64_t)gScaleX) / 1000 + (int64_t)gOffX * 10;
++        if (cx < 0) cx = 0;
++        if (cx > 28799) cx = 28799;
++        outX = (int)cx;
++    }
++    if (gScaleY != 1000u || gOffY != 0) {
++        int64_t cy = ((int64_t)outY * (int64_t)gScaleY) / 1000 + (int64_t)gOffY * 10;
++        if (cy < 0) cy = 0;
++        if (cy > 17999) cy = 17999;
++        outY = (int)cy;
++    }
++}
++
++// MiCode NT36532, nt36xxx.c (pipa-t-oss, 77dc8e22): in 10x mode the
++// stylus shares the finger coordinate space. nvtRead strips the SPI prefix.
++void publishPen(const uint8_t *pt) {
++    uint8_t *report = yudi_pen.report;
++    uint8_t next[] = {0, report[1], report[2], report[3], report[4], 0, 0};
++    if (pt) {
++        uint8_t sum = 0;
++        for (unsigned i = 0; i < kNvtPointLen; ++i) sum += pt[i];
++        const uint8_t *p = pt + kNvtPointLen;
++        // This firmware family verifies the 65-byte prefix but does not
++        // require the optional checksum in the pen extension.
++        if (!sum && p[0] == 0xf0) return; // Pen ID, not a change of proximity.
++        if (!sum && p[0] == 0x01) {
++            const unsigned rx = (p[1] << 8) | p[2], ry = (p[3] << 8) | p[4];
++            const unsigned pressure = (p[5] << 8) | p[6], distance = (p[9] << 8) | p[10];
++            if (rx < gSpanX && ry < gSpanY && pressure <= 4095u && distance <= 1u && (pressure || distance)) {
++                int x, y;
++                mapPoint(rx, ry, x, y);
++                next[0] = pressure ? 3 : 2;
++                next[1] = (uint8_t)x; next[2] = (uint8_t)(x >> 8);
++                next[3] = (uint8_t)y; next[4] = (uint8_t)(y >> 8);
++                next[5] = (uint8_t)pressure; next[6] = (uint8_t)(pressure >> 8);
++            }
++        }
++    }
++    // Exit at the last valid position on 0xff, invalid data or a controller reset.
++    if (!yudi_pen.pending && !memcmp(report, next, sizeof next)) return;
++    memcpy(report, next, sizeof next);
++    yudi_pen.pending = true;
++    if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
++}
++
+ void publishFingers(unsigned count, const int *ids, const int *xs, const int *ys) {
+     native_touch_seq = native_touch_seq + 1;
+     __asm__ volatile("dmb ish" ::: "memory");
+@@ -804,7 +867,8 @@ void touchThread(void *, wait_result_t) {
+     const bool irqArmed = !pollOnly && armTouchIrq();
+     IOLog("[YUDI-TOUCH] ready irq=%u rot=%u span=%ux%u\n", irqArmed ? 1u : 0u, gRot, gSpanX, gSpanY);
+ 
+-    uint8_t pt[kNvtPointLen];
++    uint8_t pt[kNvtExtendedLen];
++    bool penRequested = false, penScanning = false;
+     uint32_t seenIrq = gTouchIrqEvents;
+     bool prevDown = false;
+     unsigned zeroStreak = 0;
+@@ -815,6 +879,8 @@ void touchThread(void *, wait_result_t) {
+     int lastPubIds[kNvtFingers] = {}, lastPubXs[kNvtFingers] = {}, lastPubYs[kNvtFingers] = {};
+     for (;;) {
+         if (__atomic_exchange_n(&gTouchReloadReq, 0u, __ATOMIC_ACQ_REL)) {
++            publishPen(nullptr);
++            penRequested = penScanning = false;
+             if (prevDown) { publishFingers(0, nullptr, nullptr, nullptr); prevDown = false; lastPubCount = 0; }
+             IOSleep(60);
+             IOLog("[YUDI-TOUCH] panel-reset reload requested -> redownloading fw\n");
+@@ -825,6 +891,8 @@ void touchThread(void *, wait_result_t) {
+             continue;
+         }
+         if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) {
++            publishPen(nullptr);
++            penRequested = penScanning = false;
+             if (prevDown) { publishFingers(0, nullptr, nullptr, nullptr); prevDown = false; lastPubCount = 0; }
+             idleLoops = 300u;
+             IOSleep(200);
+@@ -839,7 +907,7 @@ void touchThread(void *, wait_result_t) {
+             seenIrq = gTouchIrqEvents;
+         } else {
+             // Adaptive polling: default 8 ms (~125 Hz) while active or within ~2.4 s of last touch, 14 ms when idle.
+-            IOSleep((prevDown || idleLoops < 300u) ? gPollMs : gIdleMs);
++            IOSleep((prevDown || yudi_pen.report[0] || idleLoops < 300u) ? gPollMs : gIdleMs);
+         }
+         if (__atomic_exchange_n(&gTouchAliveCheckReq, 0u, __ATOMIC_ACQ_REL) || (!prevDown && ++healthTicks >= 250u)) {
+             healthTicks = 0;
+@@ -848,6 +916,8 @@ void touchThread(void *, wait_result_t) {
+                                fi[0] != 0 && (uint8_t)(fi[0] + fi[1]) == 0xff;
+             if (!alive) {
+                 if (++deadStreak >= 2u) {
++                    publishPen(nullptr);
++                    penRequested = penScanning = false;
+                     if (prevDown) { publishFingers(0, nullptr, nullptr, nullptr); prevDown = false; lastPubCount = 0; }
+                     IOLog("[YUDI-TOUCH] fw health lost (%02x,%02x) -> redownloading fw\n", fi[0], fi[1]);
+                     if (imageDownload(native_touch_firmware, native_touch_firmware_size)) afterBoot();
+@@ -856,19 +926,39 @@ void touchThread(void *, wait_result_t) {
+                 }
+             } else {
+                 deadStreak = 0;
++                if (!penScanning) penRequested = false;
+             }
+         }
+-        if (!nvtRead(kNvtEventBuf, pt, sizeof(pt))) continue;
++        const bool penEnabled = __atomic_load_n(&yudi_pen.enabled, __ATOMIC_ACQUIRE);
++        if (penEnabled != penRequested) {
++            penRequested = penEnabled;
++            // NT36532 switch_pen_input_device: let the controller settle after boot/resume.
++            IOSleep(35);
++            const uint8_t cmd[] = {0x7b, (uint8_t)penEnabled};
++            const bool written = nvtWrite(kNvtEventBuf + kEventHostCmd, cmd, sizeof(cmd));
++            penScanning = written && penEnabled;
++            if (!written) IOLog("[YUDI-TOUCH] pen command failed, keeping finger input\n");
++        }
++        if (!nvtRead(kNvtEventBuf, pt, penScanning ? kNvtExtendedLen : kNvtPointLen)) {
++            if (!penScanning) continue;
++            publishPen(nullptr);
++            // Retry extended reads after a successful health check, not on every finger poll.
++            penScanning = false;
++            if (!nvtRead(kNvtEventBuf, pt, kNvtPointLen)) continue;
++        }
+         native_touch_frames = native_touch_frames + 1;
+         bool esd = true;
+         for (int i = 0; i < 6; ++i) esd = esd && (pt[i] == 0x77);
+         if (esd) {
++            publishPen(nullptr);
++            penRequested = penScanning = false;
+             if (prevDown) { publishFingers(0, nullptr, nullptr, nullptr); prevDown = false; }
+             idleLoops = 0;
+             IOLog("[YUDI-TOUCH] ESD recovery -> redownloading fw\n");
+             if (imageDownload(native_touch_firmware, native_touch_firmware_size)) afterBoot();
+             continue;
+         }
++        if (penScanning) publishPen(pt);
+         int ids[kNvtFingers], xs[kNvtFingers], ys[kNvtFingers];
+         unsigned count = 0;
+         for (unsigned i = 0; i < kNvtFingers; ++i) {
+@@ -887,32 +977,8 @@ void touchThread(void *, wait_result_t) {
+                 if ((int32_t)ry < native_touch_raw_extent[2]) native_touch_raw_extent[2] = (int32_t)ry;
+                 if ((int32_t)ry > native_touch_raw_extent[3]) native_touch_raw_extent[3] = (int32_t)ry;
+             }
+-            const uint32_t spanX = gSpanX > 1u ? gSpanX : 18000u;
+-            const uint32_t spanY = gSpanY > 1u ? gSpanY : 28800u;
+-            const uint32_t crx = rx < spanX ? rx : (spanX - 1u);
+-            const uint32_t cry = ry < spanY ? ry : (spanY - 1u);
+-            // Normalize into landscape 28800 x 18000 (matching NativeHidInput transformCoordinate(28800, 18000)).
+-            const uint32_t sx = (uint32_t)((uint64_t)crx * 17999ull / (spanX - 1u)); // 0..17999 (portrait X)
+-            const uint32_t sy = (uint32_t)((uint64_t)cry * 28799ull / (spanY - 1u)); // 0..28799 (portrait Y)
+-            int outX = 0, outY = 0;
+-            switch (gRot & 3u) {
+-            case 0: outX = (int)sy;            outY = (int)sx;            break;
+-            case 1: outX = (int)sy;            outY = (int)(17999u - sx); break; // matches yudi Linux nt36xxx.c
+-            case 2: outX = (int)(28799u - sy); outY = (int)sx;            break;
+-            default: outX = (int)(28799u - sy); outY = (int)(17999u - sx); break;
+-            }
+-            if (gScaleX != 1000u || gOffX != 0) {
+-                int64_t cx = ((int64_t)outX * (int64_t)gScaleX) / 1000 + (int64_t)gOffX * 10;
+-                if (cx < 0) cx = 0;
+-                if (cx > 28799) cx = 28799;
+-                outX = (int)cx;
+-            }
+-            if (gScaleY != 1000u || gOffY != 0) {
+-                int64_t cy = ((int64_t)outY * (int64_t)gScaleY) / 1000 + (int64_t)gOffY * 10;
+-                if (cy < 0) cy = 0;
+-                if (cy > 17999) cy = 17999;
+-                outY = (int)cy;
+-            }
++            int outX, outY;
++            mapPoint(rx, ry, outX, outY);
+             ids[count] = (int)(id - 1);
+             xs[count] = outX;
+             ys[count] = outY;
+@@ -994,7 +1060,8 @@ extern "C" void yudi_touch_reset_extent(void) {
+ extern "C" size_t yudi_touch_get_info(char *buf, size_t cap) {
+     return (size_t)snprintf(buf, cap,
+         "st=%u/%u err=%d fr=%u val=%u hid=%u poll=%u/%ums rot=%u span=%ux%u scale=%u/%u off=%d/%d "
+-        "raw=%d,%d raw_ext=[%d..%d, %d..%d] out=%d,%d fw=%02x,%02x,%02x%02x,%02x%02x\r\n",
++        "raw=%d,%d raw_ext=[%d..%d, %d..%d] out=%d,%d fw=%02x,%02x,%02x%02x,%02x%02x "
++        "pen_hid=%u pen_reports=%u pen_pressure=%u\r\n",
+         native_touch_stage_req, native_touch_stage_done, native_touch_error,
+         native_touch_frames, native_touch_valid, native_touch_hid_reports,
+         gPollMs, gIdleMs, gRot, gSpanX, gSpanY, gScaleX, gScaleY, gOffX, gOffY,
+@@ -1002,7 +1069,10 @@ extern "C" size_t yudi_touch_get_info(char *buf, size_t cap) {
+         native_touch_raw_extent[0], native_touch_raw_extent[1],
+         native_touch_raw_extent[2], native_touch_raw_extent[3],
+         native_touch_last_x, native_touch_last_y,
+-        gFwInfo[0], gFwInfo[1], gFwInfo[4], gFwInfo[5], gFwInfo[6], gFwInfo[7]);
++        gFwInfo[0], gFwInfo[1], gFwInfo[4], gFwInfo[5], gFwInfo[6], gFwInfo[7],
++        (unsigned)__atomic_load_n(&yudi_pen.enabled, __ATOMIC_ACQUIRE),
++        __atomic_load_n(&yudi_pen.sent, __ATOMIC_RELAXED),
++        __atomic_load_n(&yudi_pen.lastPressure, __ATOMIC_RELAXED));
+ }
+ 
+ // wdt-pet=N (diagnostic, default off): the tablet goes black / back to fastboot about 4-5 minutes after boot. This reads and logs the APSS
+diff --git a/package/YudiTrackpadMtFrame.c b/package/YudiTrackpadMtFrame.c
+index 2e1b4710e6bfbbc9f1b75ac2bd3764693f2486e4..669d18354307c9582568f7f99c5e2a2dead5ed84 100644
+--- a/package/YudiTrackpadMtFrame.c
++++ b/package/YudiTrackpadMtFrame.c
+@@ -34,6 +34,13 @@ static void mt_pack_header(uint8_t out[4], uint8_t button, uint32_t ts21)
+     out[3] = (uint8_t)((hdr >> 16) & 0xffu);
+ }
+ 
++static void mt_emit(struct yudi_mt *state, struct yudi_mt_batch *out, uint8_t button, uint32_t frame_ms, unsigned nrecords)
++{
++    mt_pack_header(out->data[out->count], button, mt_next_ts21(state, frame_ms));
++    out->length[out->count++] = 4u + 9u * nrecords;
++    ++state->sent;
++}
++
+ static void mt_pack_contact(uint8_t c[9], uint16_t x, uint16_t y, uint8_t cstate, uint8_t pressure, uint8_t slot_id)
+ {
+     const uint32_t cx = x > YUDI_TP_X_MAX ? YUDI_TP_X_MAX : x;
+@@ -112,20 +119,29 @@ static void mt_commit_frame(struct yudi_mt *state, const struct yudi_mt_finger *
+         if (matched_slot[s] || retired_slot[s]) used_mask |= (uint16_t)(1u << s);
+     }
+ 
+-    if (out->count >= YUDI_MT_MAX_OUT) return;
+     uint8_t *frame = out->data[out->count];
+     unsigned nrecords = 0;
+-    int had_retired = 0;
++    uint16_t retired_mask = 0;
+ 
+     for (unsigned s = 0; s < YUDI_MT_SLOTS; ++s) {
+         if (!retired_slot[s]) continue;
+         mt_pack_contact(frame + 4 + 9 * nrecords, state->slots[s].x, state->slots[s].y, 7u, 0u, (uint8_t)(s + 1u));
+         ++nrecords;
+-        had_retired = 1;
++        retired_mask |= (uint16_t)(1u << s);
+         state->slots[s].active = 0;
+         state->slots[s].touching = 0;
+     }
+ 
++    /* Eight replacements need 16 IDs. End all old paths before reusing any of the 15 slots. */
++    if (nrecords + nfingers > YUDI_MT_SLOTS) {
++        mt_emit(state, out, state->buttons, frame_ms, nrecords);
++        mt_emit(state, out, state->buttons, frame_ms, 0);
++        frame = out->data[out->count];
++        nrecords = 0;
++        used_mask = retired_mask = 0;
++        state->retired_last = 0;
++    }
++
+     int primary_assigned = 0;
+     for (uint8_t i = 0; i < nfingers; ++i) {
+         int slot = finger_slot[i];
+@@ -165,23 +181,12 @@ static void mt_commit_frame(struct yudi_mt *state, const struct yudi_mt_finger *
+ 
+     if (nrecords == 0 && button == state->buttons) return;
+     state->buttons = button;
+-    uint16_t retired_mask = 0;
+-    for (unsigned s = 0; s < YUDI_MT_SLOTS; ++s) {
+-        if (retired_slot[s]) retired_mask |= (uint16_t)(1u << s);
+-    }
+     state->retired_last = retired_mask;
+ 
+-    mt_pack_header(frame, button, mt_next_ts21(state, frame_ms));
+-    out->length[out->count] = 4u + 9u * nrecords;
+-    ++out->count;
+-    ++state->sent;
++    mt_emit(state, out, button, frame_ms, nrecords);
+ 
+-    if (had_retired && active_now == 0 && button == 0 && out->count < YUDI_MT_MAX_OUT) {
+-        uint8_t *empty = out->data[out->count];
+-        mt_pack_header(empty, 0u, mt_next_ts21(state, state->last_ts21 + 1u));
+-        out->length[out->count] = 4u;
+-        ++out->count;
+-        ++state->sent;
++    if (retired_mask && active_now == 0 && button == 0) {
++        mt_emit(state, out, 0u, frame_ms, 0);
+         state->retired_last = 0;
+     }
+ }
+@@ -203,9 +208,10 @@ unsigned yudi_mt_report_len(struct yudi_mt *state, const uint8_t *touchpad, uint
+     const uint8_t count = touchpad[length - 1u];
+ 
+     struct yudi_mt_finger pkt[YUDI_MT_MAX_FINGERS];
+-    uint8_t pkt_n = 0;
++    uint8_t pkt_n = 0, contact_flags = 0;
+     for (uint32_t f = 0; f < nslots; ++f) {
+         const uint8_t *p = touchpad + 2 + 6 * f;
++        contact_flags |= p[0];
+         if (!(p[0] & 1u)) continue;
+         mt_stage_add(pkt, &pkt_n, p[1], (uint16_t)(p[2] | p[3] << 8), (uint16_t)(p[4] | p[5] << 8));
+     }
+@@ -214,7 +220,9 @@ unsigned yudi_mt_report_len(struct yudi_mt *state, const uint8_t *touchpad, uint
+     if (nslots > WN8030_TOUCHPAD_FINGERS && pkt_n > WN8030_TOUCHPAD_FINGERS) ++state->single_wide;
+ 
+     if (state->staged_packets_left > 0) {
+-        if (count == 0 && pkt_n > 0 && now_ms - state->staged_at_ms <= YUDI_MT_STAGE_TIMEOUT_MS) {
++        /* A continuation may contain only in-range or confident contacts whose tips just lifted. */
++        const int continuation = count == 0 && (contact_flags & 7u);
++        if (continuation && now_ms - state->staged_at_ms <= YUDI_MT_STAGE_TIMEOUT_MS) {
+             state->staged_buttons |= raw_buttons;
+             for (uint8_t i = 0; i < pkt_n; ++i) {
+                 mt_stage_add(state->staged, &state->staged_count, pkt[i].contact_id, pkt[i].x, pkt[i].y);
+@@ -227,15 +235,16 @@ unsigned yudi_mt_report_len(struct yudi_mt *state, const uint8_t *touchpad, uint
+             }
+             return out->count;
+         }
++        /* A timed-out or superseded prefix would falsely lift contacts from the missing packets. */
+         state->staged_packets_left = 0;
+-        mt_commit_frame(state, state->staged, state->staged_count, state->staged_buttons, state->staged_at_ms, out);
+         state->staged_count = 0;
+         state->staged_buttons = 0;
++        if (continuation) return 0;
+     }
+ 
+     if (count == 0 && pkt_n > 0) return out->count;
+ 
+-    if (count > nslots && pkt_n > 0) {
++    if (count > nslots) {
+         const uint8_t capped = count > YUDI_MT_MAX_FINGERS ? YUDI_MT_MAX_FINGERS : count;
+         state->staged_count = 0;
+         for (uint8_t i = 0; i < pkt_n; ++i) {
+diff --git a/package/YudiUsbCdc.cpp b/package/YudiUsbCdc.cpp
+index 802aa03b9c088aeee1ab645db56285fa6a661dea..802d7e3523e4d7638e58b85d2c3e4d162a7cdeeb 100644
+--- a/package/YudiUsbCdc.cpp
++++ b/package/YudiUsbCdc.cpp
+@@ -85,7 +85,6 @@ extern volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
+ extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+ size_t yudi_backlight_info(char *, size_t) __attribute__((weak_import));
+ int yudi_backlight_set(uint32_t, int) __attribute__((weak_import));
+-void yudi_panel_esd_start(void) __attribute__((weak_import));
+ int yudi_panel_esd_probe(void) __attribute__((weak_import));
+ int yudi_panel_esd_recover(void) __attribute__((weak_import));
+ size_t yudi_panel_esd_info(char *, size_t) __attribute__((weak_import));
+@@ -724,13 +723,13 @@ static void handleConsoleCmd(const char *cmd) {
+         const uint32_t gfsr = gSmmu.va ? gSmmu.r(0x48u) : 0u;
+         const uint32_t cbfsr = gSmmu.va ? gSmmu.r((gSmmuPages + gSmmuBank) * 4096u + 0x58u) : 0u;
+         snprintf(buf, sizeof(buf),
+-                 "id=0x%x pkt=%u ev=%llu dtr=%u/%u ssh_port=%u conn=%u/%u/%u rx=%llu tx=%llu conns=%u errs=%u act=%u/%u txf=%x/%x/%x/%x gfsr=0x%x cbfsr=0x%x\r\n",
++                 "id=0x%x pkt=%u ev=%llu dtr=%u/%u ssh_port=%u conn=%u/%u/%u rx=%llu tx=%llu conns=%u errs=%u act=%u/%u txf=%x/%x/%x/%x gfsr=0x%x cbfsr=0x%x page_size=%u\r\n",
+                  gSnpsId, gPacket, gStatEvents, gDtr[0] ? 1u : 0u, gDtr[1] ? 1u : 0u,
+                  static_cast<unsigned>(gSshPort), gSshSock ? 1u : 0u, gSshConnecting ? 1u : 0u, gSshConnected ? 1u : 0u,
+                  gStatSshRx, gStatSshTx, gStatSshConns, gStatSshErrs,
+                  gSshRxActive ? 1u : 0u, gSshTxActive ? 1u : 0u,
+                  gCore.r(gTxFifoSiz(0)) & 0xffffu, gCore.r(gTxFifoSiz(1)) & 0xffffu,
+-                 gCore.r(gTxFifoSiz(2)) & 0xffffu, gCore.r(gTxFifoSiz(3)) & 0xffffu, gfsr, cbfsr);
++                 gCore.r(gTxFifoSiz(2)) & 0xffffu, gCore.r(gTxFifoSiz(3)) & 0xffffu, gfsr, cbfsr, static_cast<unsigned>(PAGE_SIZE));
+         conPrint(buf);
+     } else if (!strcmp(cmd, "clocks")) {
+         static char cbuf[1536];
+@@ -2063,7 +2062,6 @@ extern "C" void yudi_usb_cdc_run(void) {
+         IOLog("[YUDI-CDC] init failed; continuing boot\n");
+         return;
+     }
+-    if (yudi_panel_esd_start) yudi_panel_esd_start();
+     unsigned idleSpins = 0;
+     while (!gFailed) {
+         unsigned burst = 0;
+diff --git a/scripts/build-yudi-ath11k.py b/scripts/build-yudi-ath11k.py
+index c1f388369e87c942006484c3f5ebbd0c74de55ad..4229f3b1843a9a6d54149750dc697ff0649917b9 100644
+--- a/scripts/build-yudi-ath11k.py
++++ b/scripts/build-yudi-ath11k.py
+@@ -397,6 +397,8 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
+         'static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;\n'
+         'static uint32_t g_scan_freqs[NW_WIFI_SCAN_FREQUENCIES_MAX]; static size_t g_scan_nfreqs;\n'
+         'static int g_scan_active_targeted;\n'
++        'static int g_scan_saw_bss, g_scan_result;\n'
++        'int nw_wifi_scan_cache_result(void) { return g_scan_result; }\n'
+         'static int g_scan_pending; static int g_scan_pend_directed; static u8 g_scan_pend_ssid[32]; static u8 g_scan_pend_ssid_len;\n'
+         'static uint32_t g_scan_pend_freqs[NW_WIFI_SCAN_FREQUENCIES_MAX]; static size_t g_scan_pend_nfreqs;\n'
+         'static int yudi_freq_requested(u16 mhz, const uint32_t *freqs, size_t nfreqs) {\n'
+@@ -407,6 +409,17 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
+     assert scan_vars_old in sta, 'nw_sta.c missing scan state variables anchor'
+     sta = sta.replace(scan_vars_old, scan_vars_new, 1)
+ 
++    # The pinned scan_done(void) ABI has no success flag. Record only observations
++    # from this sweep, since the station retains old BSS entries across scans.
++    # The synchronous callback must distinguish failure (-1) from an empty success (0).
++    bss_store = '  g_bss[at] = b; nw_wifi_stats.bss_seen = g_nbss;'
++    assert bss_store in sta, 'nw_sta.c missing note_bss cache update'
++    sta = sta.replace(
++        bss_store,
++        bss_store + '\n  if (g_scan_running && b.freq && is_valid_ether_addr(b.bssid)) g_scan_saw_bss = 1;',
++        1,
++    )
++
+     scan_ch_old = (
+         '  for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n'
+         '    for (int i = 0; i < sb->n_channels; i++) if (!(sb->channels[i].flags & IEEE80211_CHAN_DISABLED)) rq->req.channels[k++] = &sb->channels[i]; }\n'
+@@ -444,6 +457,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
+         '  rq->req.n_ssids = 0; ss[rq->req.n_ssids].ssid_len = 0; rq->req.n_ssids++;      /* the wildcard: every network answers */\n'
+         '  if (len) { memcpy(ss[1].ssid, ssid, len); ss[1].ssid_len = len; rq->req.n_ssids++; }\n'
+         '  rq->req.ssids = ss;\n'
++        '  g_scan_saw_bss = 0; g_scan_result = -1;\n'
+         '  g_scan_running = 1; g_scan_active_targeted = (req_nfreqs > 0u || len > 0u); nw_wifi_stats.stage = 5;\n'
+         '  lx_log(6, "wifi: scan starts on %d channels (targeted=%u)", k, (unsigned)req_nfreqs);'
+     )
+@@ -451,7 +465,10 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
+     sta = sta.replace(scan_ch_old, scan_ch_new, 1)
+ 
+     scan_done_hdr_old = '  g_scan_running = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;'
+-    scan_done_hdr_new = '  g_scan_running = 0; g_scan_active_targeted = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;'
++    scan_done_hdr_new = (
++        '  g_scan_result = g_scan_running && !aborted && !g_scan_pending ? g_scan_saw_bss : -1;\n'
++        '  g_scan_running = 0; g_scan_active_targeted = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;'
++    )
+     assert scan_done_hdr_old in sta, 'nw_sta.c missing nw_sta_scan_done header anchor'
+     sta = sta.replace(scan_done_hdr_old, scan_done_hdr_new, 1)
+ 
+diff --git a/scripts/build-yudi-legacy-display-27.py b/scripts/build-yudi-legacy-display-27.py
+index d57bd9c261fc955bb4816e2721847635c3580e19..39595f116cd3dee10de068f1abade5b3a8ec0ded 100644
+--- a/scripts/build-yudi-legacy-display-27.py
++++ b/scripts/build-yudi-legacy-display-27.py
+@@ -692,14 +692,15 @@ probe_txt = probe_txt.replace(
+     'if(dtAttached)nub->detachFromParent(displayTreeParent,gIODTPlane);',
+     'if(dtAttached && displayTreeParent)nub->detachFromParent(displayTreeParent,gIODTPlane);'
+ )
+-# Pull SM8475 ShengSleep.o strongly out of libYudiLegacyDisplay.a (avoid weak_import skipping archive member).
++# Pull both sleep objects into the display archive's link, independent of the optional USB console.
+ require('extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));' in probe_txt,
+         'LegacyDisplayProbe.cpp missing sheng_sleep_probe weak_import declaration')
+ require('if (sheng_sleep_probe) sheng_sleep_probe();' in probe_txt,
+         'LegacyDisplayProbe.cpp missing sheng_sleep_probe call')
+ probe_txt = probe_txt.replace(
+     'extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));',
+-    'extern "C" void sheng_sleep_probe(void);',
++    'extern "C" void sheng_sleep_probe(void);\n'
++    'extern "C" void yudi_panel_esd_start(void);',
+     1,
+ )
+ probe_txt = probe_txt.replace(
+@@ -707,6 +708,12 @@ probe_txt = probe_txt.replace(
+     'sheng_sleep_probe();',
+     1,
+ )
++require('if(started && phase==4) {' in probe_txt, 'LegacyDisplayProbe.cpp missing live display start')
++probe_txt = probe_txt.replace(
++    'if(started && phase==4) {',
++    'if(started && phase==4) {\n                        yudi_panel_esd_start();',
++    1,
++)
+ # Pull SM8475 YudiDpu81Backend.o strongly out of libNativeLegacyDisplay.late.a (registers NativeDpuBackend + UBWC 4.0).
+ if 'sheng_dpu9_backend_probe' in probe_txt:
+     require('extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));' in probe_txt,
+@@ -976,6 +983,17 @@ for old, new in [
+     ('48*65536/3048,kEdgeY=48*65536/2032', '48*65536/2880,kEdgeY=48*65536/1800'),
+     ('transformCoordinate(xs[i],30480),y=transformCoordinate(ys[i],20320)',
+      'transformCoordinate(xs[i],28800),y=transformCoordinate(ys[i],18000)'),
++    ('class NativeHidInput : public IOHIDDevice {',
++     '#include "YudiPen.h"\nclass NativeHidInput : public IOHIDDevice {'),
++    ('    bool touchOnly=false;', '    bool touchOnly=false;\n    YudiPen *pen=nullptr;'),
++    ('    void touchSend() {', '    void touchSend() {\n        if(pen)pen->sendPending();'),
++    ('            if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);',
++     '            pen=YudiPen::create(provider,this);\n'
++     '            if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);\n'
++     '            if(pen)__atomic_store_n(&yudi_pen.enabled,true,__ATOMIC_RELEASE);'),
++    ('        if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);',
++     '        if((touchOnly||touchEnabled) && &native_touch_set_sink)native_touch_set_sink(nullptr,nullptr);\n'
++     '        YudiPen::disconnect(pen);'),
+     ('        unsigned touch=0;\n'
+      '        touchEnabled=PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;',
+      '        unsigned touch=0,split=1;\n'
+@@ -991,7 +1009,7 @@ for old, new in [
+ hid_src.write_text(hid_txt)
+ 
+ compile_cpp(hid_src, HID_OUT / 'NativeHidInput.o', (
+-    '-I', str(hid_inc),
++    '-I', str(hid_inc), '-I', str(KITS),
+     '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Versions/A/Headers',
+     '-DNATIVE_HID_SOURCE_API=1',
+     '-DXNU_TARGET_OS_OSX=1',
+@@ -1106,7 +1124,7 @@ btn_txt = apply_replacements((KITS / 'ButtonProbe.cpp').read_text(), BTN_REPLS,
+ btn_src.write_text(btn_txt)
+ compile_cpp(btn_src, HID_OUT / 'ButtonProbe.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'))
+ 
+-# SM8475 (yudi) Platform Deep Sleep (lid GPIO 10 + power key SPMI PDC pin 1 / SPI 481).
++# Platform sleep remains disabled while the lid and power key use polling.
+ # capep.dts pinctrl@f000000: 210 GPIOs, summary SPI 208 (0xd0), qcom,gpios-reserved = 28..31 AND 36..39.
+ SLEEP_OUT = OUT / 'yudi-sleep'
+ SLEEP_OUT.mkdir(parents=True, exist_ok=True)
+@@ -1121,7 +1139,10 @@ sleep_h = sleep_h.replace(
+     1,
+ )
+ (SLEEP_OUT / 'ShengSleep.h').write_text(sleep_h)
+-compile_cpp(KITS / 'ShengSleep.cpp', SLEEP_OUT / 'ShengSleep.o',
++# The quoted include searches the source directory before any -I paths.
++sleep_src = SLEEP_OUT / 'ShengSleep.cpp'
++sleep_src.write_bytes((KITS / 'ShengSleep.cpp').read_bytes())
++compile_cpp(sleep_src, SLEEP_OUT / 'ShengSleep.o',
+             ('-I', str(SLEEP_OUT), '-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'))
+ print('Sleep: compiled SM8475 ShengSleep.o (lid GPIO 10, reserved GPIOs 28..31 & 36..39 skipped)')
+ 
+diff --git a/scripts/build_yudi_boot_image.py b/scripts/build_yudi_boot_image.py
+index 6262f9750592cada0951cb2cd2e8e22733427cdd..2989f75568122a3460cb758854d06058a38105f4 100644
+--- a/scripts/build_yudi_boot_image.py
++++ b/scripts/build_yudi_boot_image.py
+@@ -21,6 +21,23 @@ from pathlib import Path
+ PONG_FAT_MAGIC = b"PONGFAT1"
+ PONG_FAT_HEADER_BYTES = 4096
+ 
++# DarwinBoot passes these arguments ahead of the kernel's built-in board defaults.
++# This probe stops at early XNU without a root disk. CDC runs from the BSD late probe.
++RAM_PROBE_ARGS = (
++    "-v kt_fixed_zones=120 use_contiguous_hint=0 timebase-hz=24000000 "
++    "smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 "
++    "native-source-storage=0 native-ufs-root=0 data-persist=0 data-reset=0 "
++    "storage-probe=0 ufs-bench=0 log=0 diag-export=0 "
++    "uefi-watchdog=0 wdt-pet=0 autoreset=0 boot-fastboot=0 platform-sleep=0 "
++    "adsp=0 audio=0 cdsp=0 cam=0 battery=0 charge-auth=0 slpi=0 "
++    "wifi=0 bluetooth=0 sheng-video=0 vt-paravirt=0 "
++    "dpu=0 dpu-scanout=0 gpu-power=0 gpu-addon=0 "
++    "offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 touch-poll=1 touch-split=1 touch-pen=1 "
++    "yudi-cdc=1 yudi-cdc-smmu=1 usb-delay=500 yudi-cdc-port=16273"
++)
++# Three stock 26C5035r trustcache modules in OS, SystemOS, App order.
++RAM_PROBE_TRUSTCACHE_SHA256 = "002db2e6ee9000c891bad43247bfa9c55ad6d3b2ee62e6c0b9e1965e78926da6"
++
+ 
+ def build_fat32_payload(
+     stage_dir: Path,
+@@ -67,23 +84,29 @@ def main() -> int:
+     ap.add_argument("--stock-dtb", required=True, type=Path)
+     ap.add_argument("--kernel-macho", required=True, type=Path)
+     ap.add_argument("--adt", required=True, type=Path)
+-    ap.add_argument("--root-policies", required=True, type=Path)
++    mode = ap.add_mutually_exclusive_group(required=True)
++    mode.add_argument("--root-policies", type=Path)
++    mode.add_argument("--ram-only-probe", action="store_true",
++                      help="Early XNU/USB CDC only, without OS, Data, GPU addon or UFS storage")
+     ap.add_argument("--trustcache", required=True, type=Path)
+     ap.add_argument("--data-ramdisk", type=Path, default=None, help="Optional packed Data seed (scratch-data.img)")
+     ap.add_argument("--gpu-addon", type=Path, default=None, help="Optional NGPUADD2 addon (boot-shims.bin)")
+     ap.add_argument("--mkbootimg", required=True, type=Path)
+     ap.add_argument("--out-dir", required=True, type=Path)
+     ap.add_argument("--size-mib", type=int, default=0, help="FAT32 payload size in MiB (0 = auto)")
+-    ap.add_argument(
+-        "--kernel-args",
+-        default="-v debug=0x14e keepsyms=1 serial=3 cpus=1 -no_slto_panic kt_fixed_zones=120 use_contiguous_hint=0",
+-    )
++    ap.add_argument("--kernel-args")
+     ap.add_argument(
+         "--allow-unsafe-args",
+         action="store_true",
+         help="Bypass stability guards for required Metal/VM boot-args (bisection only)",
+     )
+     args = ap.parse_args()
++    if args.ram_only_probe:
++        if args.kernel_args is not None or args.allow_unsafe_args or args.data_ramdisk or args.gpu_addon:
++            ap.error("--ram-only-probe requires fixed boot arguments and no Data or GPU addon")
++        args.kernel_args = RAM_PROBE_ARGS
++    elif args.kernel_args is None:
++        args.kernel_args = "-v debug=0x14e keepsyms=1 serial=3 cpus=1 -no_slto_panic kt_fixed_zones=120 use_contiguous_hint=0"
+ 
+     for p in (
+         args.bootshim,
+@@ -95,7 +118,7 @@ def main() -> int:
+         args.trustcache,
+         args.mkbootimg,
+     ):
+-        if not p.is_file():
++        if p is not None and not p.is_file():
+             raise SystemExit(f"ERROR: missing input {p}")
+ 
+     # Red-line guard: forbid any signature / AMFI bypass in kernel args
+@@ -131,10 +154,37 @@ def main() -> int:
+             "(patch 28 e2 1b d5 -> 1f 20 03 d5 before packing)"
+         )
+ 
++    shim = args.bootshim.read_bytes()
++    fd = args.uefi_fd.read_bytes()
++    dtb = args.stock_dtb.read_bytes()
++    adt_bytes = args.adt.read_bytes()
++    trustcache = args.trustcache.read_bytes()
++    if args.ram_only_probe:
++        from patch_yudi_adt import parse_adt, serialize_adt
++
++        # BootShim and the UEFI volume run before XNU can enforce any boot argument.
++        for name, data, expected in (
++            ("v1.0.2 BootShim", shim, "011f75e40dd6bcc575e30d82f06daca007f79b0ffe434f37576a72c2e97696cd"),
++            ("v1.0.2 multi-RAM 16K FD", fd, "c39097268885ce7d16746797c87e6940374f3c902175b6f39ce84c89e2fd4c3d"),
++            ("v1.0.2 yudi-base.adt", adt_bytes, "a8cee7050c7ca71c3e111c97397cb24cd65a19ece06cfe2c0a8a8a0046b0d8ac"),
++            ("stock 26C5035r trustcaches", trustcache, RAM_PROBE_TRUSTCACHE_SHA256),
++        ):
++            if hashlib.sha256(data).hexdigest() != expected:
++                raise SystemExit(f"ABORT: RAM probe requires unmodified {name}")
++        if (kernel_bytes[:8] != struct.pack("<II", 0xFEEDFACF, 0x100000C)
++                or kernel_bytes[12:16] != struct.pack("<I", 12) or b"YUDI_OSS_PLACEHOLDER_" in kernel_bytes):
++            raise SystemExit("ABORT: RAM probe requires a prelinked ARM64 kernel collection with device firmware")
++        # DarwinBoot requires one file per advertised slot. Omit the slots for absent devices.
++        root = parse_adt(adt_bytes)
++        memory = root.find("/chosen/memory-map")
++        for slot in ("PackedRAMDisk", "GpuAddon", "RootPolicies"):
++            memory.delete_property(slot)
++        adt_bytes = serialize_adt(root)
++
+     args.out_dir.mkdir(parents=True, exist_ok=True)
+-    payload_img = args.out_dir / "payload.img"
+-    boot_img = args.out_dir / "boot-yudi-macos-26C5035r.img"
+-    report_json = args.out_dir / "boot-yudi-macos-26C5035r.json"
++    payload_img = args.out_dir / ("payload-ram-probe.img" if args.ram_only_probe else "payload.img")
++    boot_img = args.out_dir / ("boot-yudi-ram-probe.img" if args.ram_only_probe else "boot-yudi-macos-26C5035r.img")
++    report_json = boot_img.with_suffix(".json")
+ 
+     with tempfile.TemporaryDirectory(prefix="yudi-boot-") as td:
+         tmp = Path(td)
+@@ -143,9 +193,10 @@ def main() -> int:
+         payloads.mkdir(parents=True)
+ 
+         (payloads / "kernel.macho").write_bytes(kernel_bytes)
+-        (payloads / "kernel.macho.adt").write_bytes(args.adt.read_bytes())
+-        (payloads / "kernel.macho.vroot").write_bytes(args.root_policies.read_bytes())
+-        (payloads / "kernel.macho.trustcache").write_bytes(args.trustcache.read_bytes())
++        (payloads / "kernel.macho.adt").write_bytes(adt_bytes)
++        if args.root_policies:
++            (payloads / "kernel.macho.vroot").write_bytes(args.root_policies.read_bytes())
++        (payloads / "kernel.macho.trustcache").write_bytes(trustcache)
+         if args.gpu_addon is not None:
+             if not args.gpu_addon.is_file():
+                 raise SystemExit(f"ERROR: missing gpu addon {args.gpu_addon}")
+@@ -157,6 +208,7 @@ def main() -> int:
+             (payloads / "scratch-data.img").write_bytes(args.data_ramdisk.read_bytes())
+             initrd_line = 'initrd = "Payloads/scratch-data.img"\n'
+ 
++        title = "yudi XNU RAM probe (no root disk)" if args.ram_only_probe else "macOS 27.3 (26C5035r) - Xiaomi Pad 6 Max 14 (yudi)"
+         unixnu_toml = (
+             "version = 1\n"
+             "[boot]\n"
+@@ -166,7 +218,7 @@ def main() -> int:
+             "autoload = false\n"
+             "[[entry]]\n"
+             'id = "xnu"\n'
+-            'title = "macOS 27.3 (26C5035r) - Xiaomi Pad 6 Max 14 (yudi)"\n'
++            f'title = "{title}"\n'
+             'type = "xnu"\n'
+             'path = "Payloads/kernel.macho"\n'
+             f"{initrd_line}"
+@@ -192,9 +244,6 @@ def main() -> int:
+         ramdisk_path = tmp / "ramdisk.pongfat1"
+         ramdisk_path.write_bytes(ramdisk_bytes)
+ 
+-        shim = args.bootshim.read_bytes()
+-        fd = args.uefi_fd.read_bytes()
+-        dtb = args.stock_dtb.read_bytes()
+         assert len(fd) == 0x300000, f"unexpected FD size: {len(fd):#x}"
+         assert dtb[:4] == b"\xd0\x0d\xfe\xed", "invalid DTB magic"
+ 
+@@ -231,8 +280,10 @@ def main() -> int:
+         "payload_image": str(payload_img),
+         "payload_size_mib": size_mib,
+         "kernel_macho_sha256": hashlib.sha256(args.kernel_macho.read_bytes()).hexdigest(),
+-        "adt_sha256": hashlib.sha256(args.adt.read_bytes()).hexdigest(),
+-        "root_policies_sha256": hashlib.sha256(args.root_policies.read_bytes()).hexdigest(),
++        "adt_sha256": hashlib.sha256(adt_bytes).hexdigest(),
++        "trustcache_sha256": hashlib.sha256(trustcache).hexdigest(),
++        "root_policies_sha256": hashlib.sha256(args.root_policies.read_bytes()).hexdigest() if args.root_policies else None,
++        "ram_only_probe": args.ram_only_probe,
+         "kernel_args": args.kernel_args,
+         "ram_test_command": f"fastboot boot {boot_img}",
+     }
+diff --git a/scripts/stage_yudi_device.py b/scripts/stage_yudi_device.py
+index 93f9f6e5bbd4f2ccc0bfceb6c755ed41182d8b47..e3d5d3fac5cbcd51aad1fb669320a71dff846356 100644
+--- a/scripts/stage_yudi_device.py
++++ b/scripts/stage_yudi_device.py
+@@ -224,11 +224,12 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
+         "        IOSleep(16);",
+         "    bool idle = false;\n"
+         "    bool zeroBwActive = false;\n"
++        "    bool panelOff = false;\n"
+         "    const bool tracePerf=bootArg(\"gpu-perf\",0)==1;unsigned perfTick=0;\n"
+         "    for (;;) {\n"
+-        "        const bool panelOff = (&native_legacy_panel_off &&\n"
+-        "            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n"
+-        "        IOSleep(panelOff ? 200 : 16);",
++        "        IOSleep(panelOff ? 200 : 16);\n"
++        "        panelOff = (&native_legacy_panel_off &&\n"
++        "            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);",
+     ),
+     (
+         "        if (want != cur) {\n"
+@@ -1396,9 +1397,8 @@ def stage_device(
+             apply_replacements(p, repls, rel)
+ 
+     # Branding: report WCN6855 (SM8475 ath11k) instead of upstream sheng's WCN7850,
+-    # gate the 10-second 13-line wifi-net traffic dump behind log-wifi=1, port upstream
+-    # UniXNU-sheng PR #328 (post APPLE80211_M_SCAN_CACHE_UPDATED=15 after non-empty kScanResult
+-    # iteration so CoreWiFi delivers CWScanCacheDidUpdateNotification to locationd), and apply
++    # gate the 10-second 13-line wifi-net traffic dump behind log-wifi=1, notify CoreWiFi
++    # of an actual scan cache update for locationd (reading the cache must not update it), and apply
+     # Wave 4 Wi-Fi RX/TX throughput optimizations (64-mbuf bulk RX alloc, 128-pkt RX coalescing,
+     # 512/64 TX credits, and QCA6490 hardware RX IPv4 TCP/UDP checksum offload).
+     for rel, old_s, new_s in (
+@@ -1416,8 +1416,64 @@ def stage_device(
+         ),
+         (
+             "package/WifiNet.cpp",
+-            'if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record',
+-            'if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { const bool hadResults = gScanCursor > 0; gScanCursor = 0; if (hadResults) post_event(kEvScanCacheUpdated, nullptr, 0); return EIO; }   // after the last record',
++            'unsigned gScanCursor, gScanning;',
++            'unsigned gScanCursor, gScanning, gScanFailed;\n'
++            'enum : unsigned { kScanCached = 1, kScanOnAir = 2 };\n'
++            'extern "C" int nw_wifi_scan_cache_result(void) __attribute__((weak_import));',
++        ),
++        (
++            "package/WifiNet.cpp",
++            'void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }',
++            'void on_scan_done() {\n'
++            '  const bool requested = __atomic_exchange_n(&gScanning, 0u, __ATOMIC_ACQ_REL) == kScanOnAir;\n'
++            '  const int result = &nw_wifi_scan_cache_result ? nw_wifi_scan_cache_result() : 0;\n'
++            '  if (requested && result < 0) __atomic_store_n(&gScanFailed, 1u, __ATOMIC_RELEASE);\n'
++            '  const bool hadResults = requested && gPower && result > 0;\n'
++            '  gScanCursor = 0; post_event(kEvScanDone, nullptr, 0);\n'
++            '  if (hadResults) post_event(kEvScanCacheUpdated, nullptr, 0);\n'
++            '}',
++        ),
++        (
++            "package/WifiNet.cpp",
++            'void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }',
++            'void cached_scan_done(thread_call_param_t, thread_call_param_t) {\n'
++            '  unsigned cached = kScanCached;\n'
++            '  if (!__atomic_compare_exchange_n(&gScanning, &cached, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;\n'
++            '  gScanCursor = 0; post_event(kEvScanDone, nullptr, 0);\n'
++            '}',
++        ),
++        (
++            "package/WifiNet.cpp",
++            'if (!sheng_wifi_scan_on_air(&gAir, link,',
++            'if (__atomic_exchange_n(&gScanFailed, 0u, __ATOMIC_ACQ_REL)) memset(&gAir, 0, sizeof gAir);\n'
++            '      if (!sheng_wifi_scan_on_air(&gAir, link,',
++        ),
++        (
++            "package/WifiNet.cpp",
++            'if (!merged) sheng_wifi_air_mark(&gAir, mhz, frequencies, now);',
++            'if (!merged && !ssidLength) sheng_wifi_air_mark(&gAir, mhz, frequencies, now);',
++        ),
++        (
++            "package/WifiNet.cpp",
++            'gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at;',
++            'unsigned idle = 0;\n'
++            '        if (!__atomic_compare_exchange_n(&gScanning, &idle, kScanCached, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;\n'
++            '        gScanCursor = 0; gResultsShown = 24; uint64_t at;',
++        ),
++        (
++            "package/WifiNet.cpp",
++            'const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;\n'
++            '      gScanning = 1; gScanCursor = 0;',
++            'const bool merged = __atomic_exchange_n(&gScanning, kScanOnAir, __ATOMIC_ACQ_REL) == kScanOnAir;\n'
++            '      gScanCursor = 0;',
++        ),
++        (
++            "package/WifiNet.cpp",
++            'case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;\n'
++            '    case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it',
++            'case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;\n'
++            '    case kAbortScan: __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); memset(&gAir, 0, sizeof gAir); return 0;\n'
++            '    case kScanCacheClear: memset(&gAir, 0, sizeof gAir); return 0;',
+         ),
+         ("package/WifiNet.cpp", 'check_input(); if (second % 10 == 0) log_traffic();', 'check_input(); if (diagnostics && second % 10 == 0) log_traffic();'),
+         ("package/WifiNet.cpp", 'if (!mbuf_allocpacket_list(16, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;', 'if (!mbuf_allocpacket_list(64, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;'),
+diff --git a/scripts/yudi_patches/battery_fastcharge.py b/scripts/yudi_patches/battery_fastcharge.py
+index 50ca44f8f75f071bd5f2dfc257b13d9998d6b5c7..495f745707cf417f21f0ef3f6c2c414db391ded6 100644
+--- a/scripts/yudi_patches/battery_fastcharge.py
++++ b/scripts/yudi_patches/battery_fastcharge.py
+@@ -5,11 +5,11 @@ Upgrades yudi from read-only YudiBattery to full SharkyWoA-aligned ShengBattmgr
+ 3x retries, 3x PDO2 exponential backoff re-probes, 15s late FG1 retry, 500ms VDM5 digest settle,
+ and ICL PD/PPS guard) + ShengChargeThermal (official Xiaomi [MONITOR-BAT] + [SIC-BAT] incremental
+ PID FCC up to 22000 mA + pack JEITA safety backstop) + ShengBattery, with SM8475 refinements:
+-1. observeCable() accepts EITHER UCSI PD sink OR Xiaomi RealType 6..8 (PD / PD_DRP / PD_PPS).
+-2. Adaptive refresh cadence: 10 s while externally powered, 60 s on battery.
++1. Only a sink can start PD negotiation. Reconcile UCSI and the three PMIC port types.
++2. Refresh at the thermal controller's cadence on external power, 60 s on battery.
+ 3. IOPMrootDomain AC state sync on first reading & AC edges so macOS engages battery power-saving
+    policies immediately when unplugged instead of staying stuck in AC mode from boot.
+-4. Live IORegistry "XiaomiChargeStats" telemetry dictionary (UsbMv, UsbMa, AdapterWatts,
++4. Live IORegistry "XiaomiChargeStats" telemetry dictionary (UsbMv, UsbMa, UsbPowerMw, AdapterWatts,
+    ChargeCurrentMa, InputLimitMa, RealType, ThermalLevel, FccMa, AuthState, GaugeVerified,
+    AdapterVerified, PdVerified, PowerMaxW, FastMode, QuickType, Cp1/Cp2, BatteryPowerMw) for
+    cable-free Wi-Fi SSH monitoring of 40W-67W wall charging and 1.4W idle battery draw.
+@@ -38,7 +38,7 @@ SHENG_BATTERY_YUDI_REPLS = [
+     ),
+     (
+         'constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;',
+-        'constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kRefreshChgMs = 10000, kSlowEvery = 10, kRing = 16, kMessage = 560;',
++        'constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kRefreshChgMs = SHENG_CT_POLL_MS, kSlowEvery = 10, kRing = 16, kMessage = 560;',
+     ),
+     (
+         '    bool ucsiPending = false;',
+@@ -49,22 +49,65 @@ SHENG_BATTERY_YUDI_REPLS = [
+         '    int rootAcSent = -1;\n'
+         '#endif',
+     ),
++    (
++        '            cableKnown = true; cableGeneration = generation; usbDisconnected = false;',
++        '            cableKnown = true; cableGeneration = generation; usbDisconnected = false;\n'
++        '            // Never carry type or telemetry from the previous cable into a new contract.\n'
++        '            bm.charge_known = 0;\n'
++        '            bm.valid &= ~((1ull << BmStatus) | (1ull << BmUsbOnline) | (1ull << BmUsbType) | (1ull << BmUsbAdapter) |\n'
++        '                          (1ull << BmRealType) | (1ull << BmUsbVoltage) | (1ull << BmUsbCurrent) |\n'
++        '                          (1ull << BmUsbLimit) | (1ull << BmUsbMax) | (1ull << BmPowerMax) | (1ull << BmPdVerified));\n'
++        '            bm.limit_port = -1;\n'
++        '            bm.limit_tries = 0;\n'
++        '            // A disconnect reset may still be queued behind another GLINK request.\n'
++        '            if (!chargeThermal.active) {\n'
++        '                sheng_battmgr_set_thermal_level(&bm, -1);\n'
++        '                sheng_battmgr_set_fcc_ua(&bm, 0);\n'
++        '            }',
++    ),
+     (
+         '        const int connected = ((status >> 19) & 1) && !usbDisconnected;\n'
+         '        const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);\n'
+         '        sheng_charge_auth_observe(&auth, connected, pd_sink ? 6 : 5, now);',
+-        '        const int connected = ((status >> 19) & 1) && !usbDisconnected;\n'
+-        '        const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);\n'
+-        '        const int real_type = ((bm.valid >> BmRealType) & 1ull) ? bm.value[BmRealType] : 0;\n'
+-        '        const int xm_pd = ((bm.valid >> BmUsbOnline) & 1ull) && bm.value[BmUsbOnline] != 0 &&\n'
+-        '                          real_type >= 6 && real_type <= 8;\n'
+-        '        sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);',
++        '        bm.ucsi_no_sink = !((status >> 19) & 1) || ((status >> 20) & 1);\n'
++        '        bm.ucsi_pd = !bm.ucsi_no_sink && ((status >> 16) & 7) == 3;\n'
++        '        if (bm.ucsi_no_sink || bm.ucsi_pd) bm.limit_due = 0;\n'
++        '        const int type = bm.ucsi_pd ? 6 : sheng_battmgr_usb_type(&bm);\n'
++        '        sheng_charge_auth_observe(&auth, !bm.ucsi_no_sink && !usbDisconnected, type, now);',
++    ),
++    (
++        '        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0) return;',
++        '        if (auth.pending || sheng_battmgr_busy(&bm)) return;',
++    ),
++    (
++        '        if (s.external_known && s.status_known) setIsCharging(s.charging);',
++        '        if (s.external_known && (!s.external || s.status_known)) setIsCharging(s.charging);',
++    ),
++    (
++        '        if (s.external_known && s.status_known) flag("FullyCharged", s.fully_charged);',
++        '        if (s.external_known && (!s.external || s.status_known)) flag("FullyCharged", s.fully_charged);',
++    ),
++    (
++        '            publish();\n'
++        '            if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {\n'
++        '                int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;\n'
++        '                if (!type && (bm.valid >> BmUsbType) & 1) type = bm.value[BmUsbType];\n'
++        '                if (type < 6 && (bm.valid >> BmRealType) & 1 && bm.value[BmRealType] >= 6 && bm.value[BmRealType] <= 8)\n'
++        '                    type = bm.value[BmRealType];\n'
++        '                sheng_charge_auth_observe(&auth, bm.value[BmUsbOnline], type, chargeNowMs());\n'
++        '            }',
++        '            if (!observeCable() && ((bm.valid >> BmUsbOnline) & 1u)) {\n'
++        '                sheng_charge_auth_observe(&auth, bm.value[BmUsbOnline] > 0 && !bm.ucsi_no_sink,\n'
++        '                                          sheng_battmgr_usb_type(&bm), chargeNowMs());\n'
++        '            }\n'
++        '            publish();',
+     ),
+     (
+         '        recordRaw();\n'
+         '        if (!published && !s.charge_known) return;',
+         '        recordRaw();\n'
+-        '        if (OSDictionary *xm = OSDictionary::withCapacity(24)) {\n'
++        '        if (s.external) refresh->setTimeoutMS(kRefreshChgMs);\n'
++        '        if (OSDictionary *xm = OSDictionary::withCapacity(28)) {\n'
+         '            auto putI32 = [&](const char *k, int64_t v) {\n'
+         '                if (OSNumber *n = OSNumber::withNumber((unsigned long long)v, 64)) {\n'
+         '                    xm->setObject(k, n); n->release();\n'
+@@ -77,6 +120,7 @@ SHENG_BATTERY_YUDI_REPLS = [
+         '            putI32("UsbMaxMa", native_charger_stats[5]);\n'
+         '            putI32("UsbMv", native_charger_stats[6]);\n'
+         '            putI32("UsbMa", native_charger_stats[7]);\n'
++        '            if (s.usb_power_mw >= 0) putI32("UsbPowerMw", s.usb_power_mw);\n'
+         '            putI32("ThermalLevel", native_charger_stats[10]);\n'
+         '            putI32("ThermalLevelMax", ((bm.valid >> BmThermalLevelMax) & 1ull) ? bm.value[BmThermalLevelMax] : -1);\n'
+         '            putI32("ChargeCurrentMa", native_charger_stats[11]);\n'
+@@ -112,12 +156,14 @@ SHENG_BATTERY_YUDI_REPLS = [
+         '            }\n'
+         '        }\n'
+         '#endif\n'
+-        '        if (wasUp && s.external_known) {\n'
++        '        // Keep a confirmed sink protected across read timeouts. Release limits only on a fresh offline reading.\n'
++        '        const bool offline = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] == 0;\n'
++        '        if (wasUp && (s.external || offline)) {\n'
+         '            const uint64_t nowMs = chargeNowMs();\n'
+         '            const uint32_t dtMs = (ctLastMs && nowMs >= ctLastMs) ? (uint32_t)(nowMs - ctLastMs) : SHENG_CT_POLL_MS;\n'
+         '            ctLastMs = nowMs;\n'
+         '            ShengCtInput ctIn = {};\n'
+-        '            ctIn.battery_mc = s.temperature_valid ? (int32_t)((s.temperature - 27315) * 10) : SHENG_CT_TEMP_NONE;\n'
++        '            ctIn.battery_mc = s.temperature_valid ? s.temperature * 10 : SHENG_CT_TEMP_NONE;\n'
+         '            ctIn.board_valid = 0;\n'
+         '            ctIn.usb_valid = 0;\n'
+         '            ctIn.external = s.external ? 1u : 0u;\n'
+@@ -136,13 +182,6 @@ SHENG_BATTERY_YUDI_REPLS = [
+         '        }\n'
+         '        if (!published && !s.charge_known) return;',
+     ),
+-    (
+-        '        self->handle(BmAnswer);\n'
+-        '        sender->setTimeoutMS(kRefreshMs);',
+-        '        self->handle(BmAnswer);\n'
+-        '        const bool ext = ((self->bm.valid >> BmUsbOnline) & 1ull) && self->bm.value[BmUsbOnline] != 0;\n'
+-        '        sender->setTimeoutMS(ext ? kRefreshChgMs : kRefreshMs);',
+-    ),
+     (
+         '                self->pump();\n'
+         '                self->refresh->setTimeoutMS(kRefreshMs);',
+diff --git a/scripts/yudi_patches/cpufreq_thermal.py b/scripts/yudi_patches/cpufreq_thermal.py
+index 31859d443ab560904293a1a329d8d588b10f144a..458efcece2fdc8d9bf367c8d6c16ea13a3ed58aa 100644
+--- a/scripts/yudi_patches/cpufreq_thermal.py
++++ b/scripts/yudi_patches/cpufreq_thermal.py
+@@ -166,7 +166,7 @@ CF_REPLS = [
+      '            panelOffQuietNs = 0ull;\n'
+      '        }\n'
+      '        // SM8475 4+3+1: shed big cores (cpu4..7) after 1.0 s of panel_off -> keep A510 E-cores (0x0f);\n'
+-     '        // instant 0 ms restore to wantRecMask (0xff) the moment the display wakes.\n'
++     '        // Restore the thermal policy mask on the first sample after display wake.\n'
+      '        const uint32_t effectiveRecMask = (panelOffLoop && panelOffQuietNs >= 1000000000ull && schedReady)\n'
+      '            ? 0x0fu : wantRecMask;\n'
+      '        if (effectiveRecMask != curRecMask && &sched_perfcontrol_update_recommended_cores && armInitDone) {\n'
+@@ -176,10 +176,11 @@ CF_REPLS = [
+      '        }'),
+     ('    for (;;) {\n'
+      '        IOSleep(fastPoll ? 8 : 16);',
++     '    bool panelOffLoop = false;\n'
+      '    for (;;) {\n'
+-     '        const bool panelOffLoop = (&native_legacy_panel_off &&\n'
+-     '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n'
+-     '        IOSleep(panelOffLoop ? 100 : (fastPoll ? 8 : (quietPoll ? 32 : 16)));'),
++     '        IOSleep(panelOffLoop ? 100 : (fastPoll ? 8 : (quietPoll ? 32 : 16)));\n'
++     '        panelOffLoop = (&native_legacy_panel_off &&\n'
++     '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);'),
+     ('            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {\n'
+      '                // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.\n'
+      '                while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;\n'
+diff --git a/scripts/yudi_patches/display_support.py b/scripts/yudi_patches/display_support.py
+index 830e648d928861ee0f172a3505d064a5f7603efe..a7f6574180c5f222b11d8ea0bc9c6e6d0c76a432 100644
+--- a/scripts/yudi_patches/display_support.py
++++ b/scripts/yudi_patches/display_support.py
+@@ -49,7 +49,7 @@ extern "C" void boot_progress_cancel_scanout(void) {}
+ extern "C" void boot_progress_stage(const char *) {}
+ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
+ /* Compatibility shims for UniXNU main (strong definitions so LC_DYLD_CHAINED_FIXUPS has 0 imports).
+- * Note: sheng_system_sleeping is owned by ShengSleep.cpp; sheng_display_standby_* are owned by YudiPanelEsd.cpp;
++ * Note: sheng_system_sleeping and sheng_display_standby_* are owned by YudiPanelEsd.cpp;
+  * sheng_dpu_vblank_* are owned by YudiDpuVblank.cpp; native_dpu_ubwc_* / native_dpu_set_scanout_slot are owned
+  * by YudiDpu81Backend.cpp. */
+ /* arm64_platform_idle_enter_hook / arm64_platform_idle_resume_hook are provided by patches/xnu-12377/sheng-psci-idle.patch in osfmk/arm64/cpu.c. */
+diff --git a/scripts/yudi_patches/keyboard.py b/scripts/yudi_patches/keyboard.py
+index 268acc472814af90f7b5ac5bf8c9bb3953feb442..c9d3c316e117c19b161d48f27c362969e603023b 100644
+--- a/scripts/yudi_patches/keyboard.py
++++ b/scripts/yudi_patches/keyboard.py
+@@ -263,13 +263,11 @@ KBP_REPLS = [
+      '        if (edge) {\n'
+      '            wr32(pin(PinIrq), kIntrStatus, 0);\n'
+      '            __atomic_fetch_add(&kb->mcuIrqs, 1, __ATOMIC_RELEASE);\n'
+-     '            gKbdLastInputMs = pollNow;\n'
+      '            lastFallbackMs = pollNow;\n'
+      '            highDrain = 0;\n'
+      '        } else if (pinHigh && highDrain < 4u) {\n'
+      '            ++highDrain;\n'
+      '            __atomic_fetch_add(&kb->mcuIrqs, 1, __ATOMIC_RELEASE);\n'
+-     '            gKbdLastInputMs = pollNow;\n'
+      '            lastFallbackMs = pollNow;\n'
+      '        } else if (pollNow - lastFallbackMs >= fallbackMs) {\n'
+      '            lastFallbackMs = pollNow;\n'
+@@ -499,9 +497,10 @@ KBP_REPLS = [
+      '        }',
+      '    case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:\n'
+      '        if (!kb->attached) attachCover();\n'
+-     '        gKbdLastInputMs = nowMs();\n'
+-     '        if (gKbdBlAsleep && kb->backlight) { gKbdBlAsleep = false; kb->service.statePending = true; }\n'
+      '        if (kb->hid && kb->inputEnabled) {\n'
++     '            // The IRQ line can stay high without input. Only HID frames extend active polling and backlight.\n'
++     '            gKbdLastInputMs = nowMs();\n'
++     '            if (gKbdBlAsleep && kb->backlight) { gKbdBlAsleep = false; kb->service.statePending = true; }\n'
+      '            uint8_t touchpad[64];\n'
+      '            if (f.kind == Wn8030Touchpad) {\n'
+      '                const bool hasConcat0x19 = (kb->frame[2] >= 2u * WN8030_TOUCHPAD_REPORT &&\n'
+@@ -578,7 +577,7 @@ KBP_REPLS = [
+      '            bump(7, f.kind == Wn8030Keyboard ? 1 : f.kind == Wn8030Consumer ? 0x100 : 0x10000);\n'
+      '        }'),
+     ('        kb->service.step(io);',
+-     '        if (kb->attached && kb->inputEnabled && kb->backlight && !gKbdBlAsleep && gKbdLastInputMs && now > gKbdLastInputMs + 30000ULL) {\n'
++     '        if (kb->attached && kb->inputEnabled && kb->backlight && !gKbdBlAsleep && now > gKbdLastInputMs + 30000ULL) {\n'
+      '            gKbdBlAsleep = true;\n'
+      '            kb->service.statePending = true;\n'
+      '        }\n'
+diff --git a/scripts/yudi_patches/video_venus.py b/scripts/yudi_patches/video_venus.py
+index 6158d31814aa0c650e62448417c6fa725657bb7b..8befad8a2b2c27464777a987914cb71b3a2e26d9 100644
+--- a/scripts/yudi_patches/video_venus.py
++++ b/scripts/yudi_patches/video_venus.py
+@@ -12,8 +12,8 @@ All register offsets and sequences verified verbatim against Linux mainline:
+ - Stock yudi capep.dts (qcom,msm-vidc-iris2 @ 0x0aa00000+0xf0000, video_cc @ 0x0aaf0000, SPI 174,
+   PAS ID 9, vpu20_4v.mbn, CMD_DB 0x80860000, carveout 0x85700000/7 MiB, Active TCS 4,
+   non_secure_cb SID 0x2180/0x400 + non_secure_pixel_cb SID 0x2187/0x400 -> {0x2180, 0x2187, 0x2580, 0x2587})
+-- VPU 2.0 hardware codecs: H.264 (avc1), HEVC 8/10-bit (hvc1/hev1), VP9 (vp09); AV1 disabled by
+-  default on VPU 2.0 so macOS VideoToolbox uses AV1DecoderSW.bundle cleanly.
++- VPU 2.0 hardware codecs: H.264 (avc1), HEVC 8/10-bit (hvc1/hev1), VP9 (vp09); AV1 stays
++  with macOS VideoToolbox's software decoder.
+ """
+ from __future__ import annotations
+ 
+@@ -127,6 +127,7 @@ VIDEO_PROBE_REPLS = [
+     (
+         'const char kFirmware[] = "/private/var/ngpu/firmware/qcom/sm8550/sheng/vpu30_4v.mbn";',
+         'const char kFirmware[] = "/private/var/ngpu/firmware/qcom/sm8475/yudi/vpu20_4v.mbn";\n'
++        'const char kFirmwareVendor[] = "/private/var/firmware/qcom/sm8475/Xiaomi/yudi/vpu20_4v.mbn";\n'
+         'const char kFirmwareUser[] = "/Users/yudi/.yudi-firmware/qcom/sm8475/yudi/vpu20_4v.mbn";\n'
+         'const char kFirmwareModem[] = "modem:vpu20_4v";',
+     ),
+@@ -151,7 +152,7 @@ VIDEO_PROBE_REPLS = [
+         '    IOLog("[YUDI-VID] SM8475 Venus/Iris2 VPU 2.0 ready: bank=%u asid=%u oas=%u uc=0x%x\\n", v.domain.bank, v.domain.asid, (unsigned)v.mmu.arena.config.output_bits, v.uc.iova);\n'
+         '    return true;',
+     ),
+-    # 3-path firmware lookup: /private/var/ngpu -> /Users/yudi/.yudi-firmware -> modem:vpu20_4v
++    # Prefer the tablet's split modem image. A standalone .mbn may only contain headers.
+     (
+         'int loadFirmwareImage()\n'
+         '{\n'
+@@ -182,11 +183,27 @@ VIDEO_PROBE_REPLS = [
+         '{\n'
+         '    void *file = nullptr;\n'
+         '    uint64_t size = 0;\n'
+-        '    int rc = sheng_fw_open(kFirmware, &file, &size);\n'
++        '    int rc = sheng_fw_open(kFirmwareModem, &file, &size);\n'
++        '    if (rc) rc = sheng_fw_open(kFirmware, &file, &size);\n'
++        '    if (rc) rc = sheng_fw_open(kFirmwareVendor, &file, &size);\n'
+         '    if (rc) rc = sheng_fw_open(kFirmwareUser, &file, &size);\n'
+-        '    if (rc) rc = sheng_fw_open(kFirmwareModem, &file, &size);\n'
+         '    if (rc) return (native_gpu_addon_stage < 1) ? -EAGAIN : -rc;',
+     ),
++    # Balance prepare/complete and PAS init/shutdown even if the next setup step fails.
++    (
++        '        if (!meta || meta->prepare() != kIOReturnSuccess) rc = -ENOMEM;',
++        '        if (!meta || meta->prepare() != kIOReturnSuccess) {\n'
++        '            OSSafeReleaseNULL(meta);\n'
++        '            rc = -ENOMEM;\n'
++        '        }',
++    ),
++    (
++        '    if (!rc && image->relocatable &&',
++        '    const bool pasInitialized = !rc;\n'
++        '    if (!rc && image->relocatable &&',
++    ),
++    ('    bool initialized = !rc;\n', ''),
++    ('    } else if (rc && initialized) {', '    } else if (rc && pasInitialized) {'),
+     # XNU ARM64 kIOMapWriteCombineCache maps as Device-GRE: memcpy/bzero (stp q / dc zva) panics with Alignment Fault!
+     (
+         '        uint8_t *to = const_cast<uint8_t *>(region.va) + at;\n'
+@@ -257,6 +274,56 @@ IRIS_CORE_VPU2_REPLS = [
+         '    /* SM8475 VPU 2.0 (iris_vpu2.c): power_off_hw skips VPU3-only 0x1f000 AON NOC reset. */\n'
+         '    c->ops->power_off_hardware(c->ops->context);',
+     ),
++    # wait_init drops the device lock. Keep a powered, unacknowledged core closed to other sessions.
++    (
++        '    if (c->state == QcomIrisCoreError) return -EINVAL;\n'
++        '    c->state = QcomIrisCoreInit;',
++        '    if (c->state == QcomIrisCoreError) return -EINVAL;\n'
++        '    if (c->powered) return -EBUSY;\n'
++        '    c->state = QcomIrisCoreInit;',
++    ),
++    (
++        '    if (!c->ops->wait_init(c->ops->context, QCOM_IRIS_RESPONSE_TIMEOUT_MS)) {\n'
++        '        c->state = QcomIrisCoreError;\n'
++        '        note(c, "iris: no answer to the system init");\n'
++        '        return -ETIMEDOUT;\n'
++        '    }\n'
++        '    return c->state == QcomIrisCoreInit ? 0 : -EIO;',
++        '    c->state = QcomIrisCoreDeinit;\n'
++        '    if (!c->ops->wait_init(c->ops->context, QCOM_IRIS_RESPONSE_TIMEOUT_MS)) {\n'
++        '        note(c, "iris: no answer to the system init");\n'
++        '        ret = -ETIMEDOUT;\n'
++        '    } else if (c->state == QcomIrisCoreDeinit) {\n'
++        '        c->state = QcomIrisCoreInit;\n'
++        '        return 0;\n'
++        '    } else {\n'
++        '        ret = -EIO;\n'
++        '    }',
++    ),
++    # The init waiter owns firmware and clock teardown. Only runtime failures need the recovery worker.
++    (
++        '    c->last_error = type;\n'
++        '    c->state = QcomIrisCoreError;\n'
++        '    note(c, "iris: system error");',
++        '    if (c->state == QcomIrisCoreError) return;\n'
++        '    const bool starting = c->state == QcomIrisCoreDeinit;\n'
++        '    c->last_error = type;\n'
++        '    c->state = QcomIrisCoreError;\n'
++        '    note(c, "iris: system error");\n'
++        '    if (starting) {c->ops->signal_init(c->ops->context); return;}',
++    ),
++    (
++        '    if (e.error) {system_error(c, e.error_type); return;}',
++        '    if (e.error) {system_error(c, e.error_type); return;}\n'
++        '    if (c->state != QcomIrisCoreDeinit) return; /* No init waiter for a late reply. */',
++    ),
++    (
++        '    qcom_iris_core_deinit(c);\n'
++        '    qcom_iris_core_init(c);',
++        '    qcom_iris_core_deinit(c);\n'
++        '    if (!qcom_iris_core_init(c) && !c->usage)\n'
++        '        c->ops->schedule_suspend(c->ops->context, QCOM_IRIS_AUTOSUSPEND_MS);',
++    ),
+ ]
+ 
+ IRIS_SESSION_VPU2_REPLS = [
+@@ -374,15 +441,22 @@ VTHOST_VPU2_REPLS = [
+         '    }\n'
+         '    return offered != 0;\n'
+         '}',
+-        'bool av1Offered() {\n'
+-        '    static int offered = -1;\n'
+-        '    if (offered < 0) {\n'
+-        '        int value = 0; /* SM8475 VPU 2.0 has no hardware AV1 decoder (override with vt-av1=1) */\n'
+-        '        PE_parse_boot_argn("vt-av1", &value, sizeof value);\n'
+-        '        offered = value != 0;\n'
+-        '    }\n'
+-        '    return offered != 0;\n'
+-        '}',
++        'bool av1Offered() { return false; }',
++    ),
++    # The host already accepts both HEVC sample entries in startSession and parses their hvcC atoms.
++    (
++        '                const int type = p->string(codecs[i][0]);',
++        '                int types[2] = {p->string(codecs[i][0])};\n'
++        '                const bool hevc = !strcmp(codecs[i][0], "hvc1");\n'
++        '                if (hevc) types[1] = p->string("hev1");',
++    ),
++    (
++        'p->array(&type, 1), p->string(codecs[i][2])',
++        'p->array(types, hevc ? 2 : 1), p->string(codecs[i][2])',
++    ),
++    (
++        '        return chroma == 1 && lumaDepth <= 10 && chromaDepth <= 10;',
++        '        return chroma == 1 && lumaDepth == chromaDepth && (lumaDepth == 8 || lumaDepth == 10);',
+     ),
+ ]
+ 
+diff --git a/tools/YudiStatsV3.swift b/tools/YudiStatsV3.swift
+index 4641d6e37a9d4ff39d4ee76b37863d8e2146e19f..224e49c8f5b3bc4b8ecd6b789cf36f4b64591f4b 100644
+--- a/tools/YudiStatsV3.swift
++++ b/tools/YudiStatsV3.swift
+@@ -53,7 +53,6 @@ final class SystemStatsModel: ObservableObject {
+     var battPercent: Int = 100
+     var battExternal: Bool = false
+     var battCharging: Bool = false
+-    var battWatts: Double = 0
+     var battCellWatts: Double = 0
+     var battVolts: Double = 0
+     var battAmps: Double = 0
+@@ -63,7 +62,7 @@ final class SystemStatsModel: ObservableObject {
+     var adapterVolts: Double = 0
+     var adapterAmps: Double = 0
+     var adapterMaxWatts: Double = 0
+-    var adapterLiveWatts: Double = 0
++    var adapterLiveWatts: Double?
+ 
+     var diskUsedGB: Double = 0
+     var diskTotalGB: Double = 0
+@@ -787,7 +786,10 @@ final class SystemStatsModel: ObservableObject {
+         battExternal = (state == kIOPSACPowerValue as String)
+         battCharging = desc[kIOPSIsChargingKey as String] as? Bool ?? false
+ 
+-        let yudiSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("YudiBattery"))
++        adapterLiveWatts = nil
++        adapterMaxWatts = 0
++        let shengSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ShengBattery"))
++        let yudiSvc = shengSvc != 0 ? shengSvc : IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("YudiBattery"))
+         let service = yudiSvc != 0 ? yudiSvc : IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+         if service != 0 {
+             defer { IOObjectRelease(service) }
+@@ -800,7 +802,7 @@ final class SystemStatsModel: ObservableObject {
+                 battVolts = Double(v) / 1000.0
+             }
+             if let a = readSigned64("InstantAmperage") ?? readSigned64("Amperage") {
+-                battAmps = Double(a) / 1000.0
++                battAmps = Double(Int32(truncatingIfNeeded: a)) / 1000.0
+             }
+             if let t = readSigned64("Temperature"), t > 0 {
+                 battTempC = Double(t) / 100.0
+@@ -815,27 +817,18 @@ final class SystemStatsModel: ObservableObject {
+             }
+             battCellWatts = battVolts * battAmps
+ 
+-            adapterVolts = 0
+-            adapterAmps = 0
+-            adapterMaxWatts = 0
+-            adapterLiveWatts = 0
+             if let ad = IORegistryEntryCreateCFProperty(service, "AdapterDetails" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] {
+-                if let mv = (ad["AdapterVoltage"] as? NSNumber)?.int64Value, mv > 0 {
+-                    adapterVolts = Double(mv) / 1000.0
+-                }
+-                if let ma = (ad["Current"] as? NSNumber)?.int64Value, ma > 0 {
+-                    adapterAmps = Double(ma) / 1000.0
+-                }
+                 if let w = (ad["Watts"] as? NSNumber)?.int64Value, w > 0 {
+                     // SM8475 QTI battmgr publishes PowerMax in mW (e.g. 9890 mW = 9.9 W); AppleSmartBattery uses W
+                     adapterMaxWatts = w > 250 ? (Double(w) / 1000.0) : Double(w)
+                 }
+-                adapterLiveWatts = adapterVolts * adapterAmps
+             }
+-            if battExternal {
+-                battWatts = adapterLiveWatts > 0.1 ? adapterLiveWatts : (adapterMaxWatts > 0.1 ? adapterMaxWatts : abs(battCellWatts))
+-            } else {
+-                battWatts = abs(battCellWatts)
++            if battExternal,
++               let xm = IORegistryEntryCreateCFProperty(service, "XiaomiChargeStats" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: NSNumber],
++               let mw = xm["UsbPowerMw"], let mv = xm["UsbMv"], let ma = xm["UsbMa"] {
++                adapterVolts = mv.doubleValue / 1000.0
++                adapterAmps = abs(Double(ma.int64Value)) / 1000.0
++                adapterLiveWatts = mw.doubleValue / 1000.0
+             }
+         }
+     }
+@@ -1078,7 +1071,9 @@ struct DashboardView: View {
+                             .background((model.battTempC >= 42 ? Color.red : (model.battTempC >= 36 ? Color.orange : Color.blue)).opacity(0.14))
+                             .cornerRadius(6)
+                     }
+-                    Text(model.battExternal ? String(format: "⚡ 供电 %.1f W", model.battWatts) : String(format: "⚡ %.1f W", model.battWatts))
++                    Text(model.battExternal
++                         ? (model.adapterLiveWatts.map { String(format: "⚡ 输入 %.1f W", $0) } ?? "⚡ 输入 —")
++                         : String(format: "⚡ %.1f W", abs(model.battCellWatts)))
+                         .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                         .padding(.horizontal, 7).padding(.vertical, 2)
+                         .background(Color.green.opacity(0.16))
+@@ -1087,8 +1082,11 @@ struct DashboardView: View {
+                 ProgressView(value: Double(model.battPercent), total: 100)
+                     .tint(.green)
+                 Divider().opacity(0.4)
+-                if model.battExternal && model.adapterVolts > 0.1 {
+-                    statRow("外部输入", String(format: "%.2f V · %.2f A (上限 %.1fW)", model.adapterVolts, model.adapterAmps, max(model.adapterMaxWatts, model.adapterLiveWatts)))
++                if model.battExternal && model.adapterLiveWatts != nil {
++                    statRow("外部输入", String(format: "%.2f V · %.2f A", model.adapterVolts, model.adapterAmps))
++                }
++                if model.battExternal && model.adapterMaxWatts > 0 {
++                    statRow("适配器报告功率", String(format: "%.1f W", model.adapterMaxWatts))
+                 }
+                 statRow("电芯电压 / 电流", String(format: "%.2f V · %+.2f A (%+.1fW)", model.battVolts, model.battAmps, model.battCellWatts))
+                 statRow("电池温度 / 机身", model.socTempC > 1.0
+diff --git a/package/YudiPen.h b/package/YudiPen.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cc3e47104fbaec2346a58514258c3d49fbf1540
+--- /dev/null
++++ b/package/YudiPen.h
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++// The touch thread owns the sample. Its synchronous IOWorkLoop::runAction
++// finishes before the next SPI read, even when only the pressure changed.
++struct YudiPenState {
++    bool enabled, pending;
++    uint8_t report[7]; // Tip/In Range, little-endian X, Y, Tip Pressure
++    uint32_t sent, lastPressure;
++};
++extern "C" YudiPenState yudi_pen;
++
++#if defined(NATIVE_HID_SOURCE_API) && NATIVE_HID_SOURCE_API
++// A separate service avoids the finger collection's DigitizerCollectionDispatch
++// policy, which would wrap each stylus event in a touch-screen finger event.
++class YudiPen : public IOHIDDevice {
++    OSDeclareDefaultStructors(YudiPen)
++    IOWorkLoop *loop = nullptr;
++
++public:
++    IOWorkLoop *getWorkLoop() const override { return loop; }
++    OSString *newTransportString() const override { return OSString::withCString("SPI"); }
++    OSString *newProductString() const override { return OSString::withCString("Xiaomi Pad 6 Max Pen"); }
++    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
++        static const uint8_t descriptor[] = {
++            0x05,0x0d,0x09,0x02,0xa1,0x01,0x09,0x20,0xa1,0x00, // Pen / Stylus
++            0x09,0x42,0x09,0x32,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x02,0x81,0x02,
++            0x75,0x06,0x95,0x01,0x81,0x03,
++            0x05,0x01,0x75,0x10,0x09,0x30,0x26,0x7f,0x70,0x81,0x02, // X 0..28799
++            0x09,0x31,0x26,0x4f,0x46,0x81,0x02, // Y 0..17999
++            0x05,0x0d,0x09,0x30,0x26,0xff,0x0f,0x81,0x02,0xc0,0xc0,
++        };
++        if (!out) return kIOReturnBadArgument;
++        *out = IOBufferMemoryDescriptor::withBytes(descriptor, sizeof descriptor, kIODirectionNone);
++        return *out ? kIOReturnSuccess : kIOReturnNoMemory;
++    }
++    static YudiPen *create(IOService *provider, IOService *touch) {
++        unsigned enable = 0;
++        if (!PE_parse_boot_argn("touch-pen", &enable, sizeof(enable)) || enable != 1) return nullptr;
++        YudiPen *pen = new YudiPen;
++        IOService *service = pen;
++        if (service && service->init() && service->attach(provider)) {
++            pen->loop = touch->getWorkLoop();
++            pen->loop->retain();
++            service->setProperty("HIDDefaultBehavior", true);
++            service->setProperty("Built-In", true);
++            service->setProperty("DisplayIntegrated", true);
++            if (OSObject *uuid = touch->getProperty("displayUUID")) {
++                service->setProperty("displayUUID", uuid);
++                service->setProperty("kUSBContainerID", uuid);
++            }
++            if (service->start(provider)) return pen;
++            service->detach(provider);
++        }
++        OSSafeReleaseNULL(pen);
++        IOLog("[YUDI-TOUCH] pen HID startup failed, keeping finger input\n");
++        return nullptr;
++    }
++    void sendPending() {
++        if (!yudi_pen.pending) return;
++        IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::withBytes(yudi_pen.report, sizeof yudi_pen.report, kIODirectionNone);
++        if (!buffer) return;
++        if (handleReport(buffer, kIOHIDReportTypeInput, 0) == kIOReturnSuccess) {
++            yudi_pen.pending = false;
++            const uint32_t pressure = yudi_pen.report[5] | (yudi_pen.report[6] << 8);
++            __atomic_store_n(&yudi_pen.lastPressure, pressure, __ATOMIC_RELAXED);
++            __atomic_add_fetch(&yudi_pen.sent, 1u, __ATOMIC_RELAXED);
++        }
++        buffer->release();
++    }
++    static void disconnect(YudiPen *&slot) {
++        if (!slot) return;
++        __atomic_store_n(&yudi_pen.enabled, false, __ATOMIC_RELEASE);
++        YudiPen *pen = slot;
++        // Let any in-flight touchSend finish before dropping its device.
++        pen->loop->runAction([](OSObject *, void *arg, void *, void *, void *) -> IOReturn {
++            *static_cast<YudiPen **>(arg) = nullptr;
++            return kIOReturnSuccess;
++        }, pen, &slot);
++        pen->terminate();
++        pen->release();
++    }
++    void free() override {
++        OSSafeReleaseNULL(loop);
++        IOHIDDevice::free();
++    }
++};
++OSDefineMetaClassAndStructors(YudiPen, IOHIDDevice)
++#endif
